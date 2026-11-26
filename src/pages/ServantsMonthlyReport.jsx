@@ -83,7 +83,7 @@ export default function ServantsMonthlyReport() {
                     console.error("Error filtering active servants:", err);
                 }
 
-                // 👑 Build canonical servant index to resolve any UID / Phone / Name variation
+                // Build canonical servant index to resolve any UID / Phone / Name variation
                 const { canonicalList, resolveServant } = buildCanonicalServantIndex(baseServants);
 
                 // Extract Osras for dropdown
@@ -140,7 +140,7 @@ export default function ServantsMonthlyReport() {
                         records.forEach(r => {
                             const wIdx = allWeekDates.indexOf(r.weekDate);
                             if (wIdx >= 0 && wIdx < 5) {
-                                attendanceArr[wIdx] = r.attendance === 'حضور' ? '✅' : r.attendance === 'غياب' ? '❌' : '🟡';
+                                attendanceArr[wIdx] = r.attendance === 'حضور' ? 'حاضر' : r.attendance === 'غياب' ? 'غائب' : 'اعتذار';
                             }
                         });
                     }
@@ -188,9 +188,9 @@ export default function ServantsMonthlyReport() {
                         tasbeha: `${tasbehaCount}/${totalWeeks}`,
                         preparation: `${prepCount}/${totalWeeks}`,
                         meeting: `${meetingCount}/${totalWeeks}`,
-                        visitation: viewMode === 'monthly' ? (records.some(r => r.visitation) ? '✅' : '❌') : visitationCount,
+                        visitation: viewMode === 'monthly' ? (records.some(r => r.visitation) ? 'نعم' : 'لا') : visitationCount,
                         confessionDate,
-                        activitiesService: viewMode === 'monthly' ? (records.some(r => r.activitiesService) ? '✅' : '❌') : serviceActivityCount,
+                        activitiesService: viewMode === 'monthly' ? (records.some(r => r.activitiesService) ? 'نعم' : 'لا') : serviceActivityCount,
                         activitiesDiocese: viewMode === 'monthly' ? activitiesDiocese : dioceseActivityCount,
                         tasks,
                         weeklyNotes,

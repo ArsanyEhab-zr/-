@@ -10,13 +10,13 @@ import {
     areStrictDuplicateChildren,
     normalizeToValidSyncKey
 } from '../utils/nameUtils';
-import { getCurrentServantModificationName } from '../db/sync';
+import { getCurrentServantModificationName, syncDataWithCloud } from '../db/sync';
 
 export default function ExcelImporter() {
     const [isImporting, setIsImporting] = useState(false);
     const { triggerAutoSync } = useAutoSync();
 
-    // 🧠 المُترجم الذكي للتواريخ العربية والإنجليزية
+    // المُترجم الذكي للتواريخ العربية والإنجليزية
     const parseArabicDate = (dateString) => {
         if (!dateString) return { bMonth: null, bDay: null };
         const str = String(dateString).trim();
@@ -228,18 +228,16 @@ export default function ExcelImporter() {
                         }
 
                         if (existingChild) {
-                            const finalId = ensureCleanChildId(existingChild.id, childData.gender, undefined, existingIds);
-                            const resolvedSyncKey = childData.syncKey || existingChild.syncKey || fallbackSyncKey;
-                            const oldSyncKey = (existingChild.syncKey && resolvedSyncKey && existingChild.syncKey !== resolvedSyncKey)
-                                ? existingChild.syncKey
-                                : (existingChild.oldSyncKey || null);
+                            // PRINT-SHOP FREEZE: NEVER change an existing child's `id` or silently migrate their `syncKey`!
+                            const finalId = String(existingChild.id);
+                            const resolvedSyncKey = existingChild.syncKey || childData.syncKey || fallbackSyncKey;
 
                             const updated = {
                                 ...existingChild,
                                 ...childData,
                                 id: finalId,
                                 syncKey: resolvedSyncKey,
-                                oldSyncKey,
+                                oldSyncKey: existingChild.oldSyncKey || null,
                                 movedTo: null,
                                 profilePic: safePic,
                                 streak: childData.streak || existingChild.streak || 0,
@@ -251,12 +249,10 @@ export default function ExcelImporter() {
                                 updatedAt: now,
                                 isDirty: true,
                                 isDeleted: false,
+                                deleted: false,
                                 deletedAt: null,
                                 deletedBy: null
                             };
-                            if (existingChild.id !== finalId) {
-                                await db.children.delete(existingChild.id);
-                            }
                             await db.children.put(updated);
                             Object.assign(existingChild, updated);
                         } else {
@@ -266,6 +262,8 @@ export default function ExcelImporter() {
                             childData.updatedAt = now;
                             childData.lastModifiedBy = modifierName;
                             childData.isDirty = true;
+                            childData.isDeleted = false;
+                            childData.deleted = false;
                             existingIds.add(finalId);
                             await db.children.put(childData);
                             existingChildren.push({ ...childData });
@@ -282,19 +280,27 @@ export default function ExcelImporter() {
                 }
 
                 if (successCount > 0) {
-                    triggerAutoSync();
+                    if (navigator.onLine) {
+                        try {
+                            await syncDataWithCloud();
+                        } catch (_) {
+                            triggerAutoSync();
+                        }
+                    } else {
+                        triggerAutoSync();
+                    }
                 }
 
                 if (errorRows.length > 0) {
                     const sampleErrors = errorRows.slice(0, 5).map(e => `سطر ${e.row} (${e.name}): ${e.error}`).join('\n');
                     const remainingNotice = errorRows.length > 5 ? `\n... و ${errorRows.length - 5} صفوف أخرى.` : '';
-                    alert(`تم استيراد وتحديث ${successCount} مخدوم بنجاح! ⚠️\nتم تخطي ${errorRows.length} صف بسبب أخطاء:\n${sampleErrors}${remainingNotice}`);
+                    alert(`تم استيراد وتحديث ${successCount} مخدوم بنجاح!\nتم تخطي ${errorRows.length} صف بسبب أخطاء:\n${sampleErrors}${remainingNotice}`);
                 } else {
-                    alert(`مبروك! تم استيراد وتحديث ${successCount} مخدوم بنجاح مع الحفاظ الكامل على الصور والفصول! 🎉`);
+                    alert(`تم استيراد وتحديث ${successCount} مخدوم بنجاح ومزامنتهم مع السحابة مع الحفاظ الكامل على الصور والأكواد والفصول!`);
                 }
 
                 if (successCount > 0) {
-                    window.location.reload();
+                    window.dispatchEvent(new CustomEvent('children-updated'));
                 }
             } catch (err) {
                 console.error(err);

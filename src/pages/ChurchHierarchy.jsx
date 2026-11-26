@@ -8,14 +8,14 @@ import { handleImageError } from '../utils/imageUtils';
 export default function ChurchHierarchy() {
     const [isOsrasOpen, setIsOsrasOpen] = useState(false);
 
-    // 🌟 جلب إعدادات اللوجوهات من النظام (لو موجودة)
+    // جلب إعدادات اللوجوهات من النظام (لو موجودة)
     const [appSettings, setAppSettings] = useState({ osraLogo: "", khedmaLogo: "" });
     useEffect(() => {
         const saved = localStorage.getItem('appSettings');
         if (saved) setAppSettings(JSON.parse(saved));
     }, []);
 
-    // 🗂️ داتا الهيكل الإداري (تقدر تعدل الأسماء براحتك)
+    // داتا الهيكل الإداري (تقدر تعدل الأسماء براحتك)
     const hierarchyData = {
         mainService: {
             name: "خدمة المرحلة الابتدائية",

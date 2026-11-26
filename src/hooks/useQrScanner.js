@@ -4,7 +4,7 @@ import { db } from '../db/database';
 import { TENANT_CONFIG } from '../config/tenantConfig';
 
 // ─────────────────────────────────────────────
-// 🎵 Web Audio API — Zero-dependency sound FX
+// Web Audio API — Zero-dependency sound FX
 // ─────────────────────────────────────────────
 const AudioCtxRef = { ctx: null };
 
@@ -54,7 +54,7 @@ function playSuccessChime() {
 }
 
 // ─────────────────────────────────────────────
-// 🔍 QR Code Prefix Validation
+// QR Code Prefix Validation
 // ─────────────────────────────────────────────
 const QR_PREFIX = 'KHD:';
 
@@ -71,7 +71,7 @@ function parseQrCode(rawText) {
 }
 
 // ─────────────────────────────────────────────
-// 🪝 useQrScanner Hook
+// useQrScanner Hook
 // ─────────────────────────────────────────────
 export default function useQrScanner() {
     const scannerRef = useRef(null);
@@ -100,70 +100,99 @@ export default function useQrScanner() {
         setTimeout(() => setFlashColor(null), 300);
     }, []);
 
-    // ─── Resolve child name from Dexie ───
-    const resolveChildName = useCallback(async (childId) => {
+    // Resolve child from Dexie with automatic `mergedIntoCode` / `aliasIds` redirect!
+    const resolveChildName = useCallback(async (rawChildId) => {
         try {
-            const child = await db.children.get(childId);
-            if (child && !child.isDeleted) {
-                return { name: child.name || 'بدون اسم', gender: child.gender || '' };
+            const scannedId = String(rawChildId || '').trim();
+            let child = await db.children.get(scannedId);
+
+            // 1. If scanned record was soft-deleted and merged into an official Print-Shop code, redirect automatically!
+            if (child && (child.isDeleted || child.deleted) && (child.mergedIntoCode || child.mergedInto)) {
+                const targetId = String(child.mergedIntoCode || child.mergedInto).trim();
+                const targetChild = await db.children.get(targetId);
+                if (targetChild && !targetChild.isDeleted && !targetChild.deleted) {
+                    return {
+                        resolvedChildId: String(targetChild.id),
+                        name: targetChild.name || 'بدون اسم',
+                        gender: targetChild.gender || '',
+                        redirectedFrom: scannedId
+                    };
+                }
             }
-            return { name: `ID: ${childId} (غير موجود)`, gender: '' };
+
+            // 2. Active direct match
+            if (child && !child.isDeleted && !child.deleted) {
+                return {
+                    resolvedChildId: String(child.id),
+                    name: child.name || 'بدون اسم',
+                    gender: child.gender || '',
+                    redirectedFrom: null
+                };
+            }
+
+            // 3. Fallback: search active children whose `aliasIds` contains the scanned duplicate card code
+            const aliasMatch = await db.children
+                .filter(c => !c.isDeleted && !c.deleted && Array.isArray(c.aliasIds) && c.aliasIds.includes(scannedId))
+                .first();
+            if (aliasMatch) {
+                return {
+                    resolvedChildId: String(aliasMatch.id),
+                    name: aliasMatch.name || 'بدون اسم',
+                    gender: aliasMatch.gender || '',
+                    redirectedFrom: scannedId
+                };
+            }
+
+            return { resolvedChildId: scannedId, name: `ID: ${scannedId} (غير موجود)`, gender: '', redirectedFrom: null };
         } catch (_e) {
-            return { name: `ID: ${childId}`, gender: '' };
+            return { resolvedChildId: String(rawChildId), name: `ID: ${rawChildId}`, gender: '', redirectedFrom: null };
         }
     }, []);
 
-    // ─── Handle successful QR decode ───
+    // Handle successful QR decode
     const handleScanSuccess = useCallback(async (decodedText) => {
         if (scanLockRef.current) return;
 
         const parsed = parseQrCode(decodedText);
 
         if (!parsed) {
-            // Not a valid QR code
             scanLockRef.current = true;
             setIsProcessing(true);
             setTimeout(() => { scanLockRef.current = false; setIsProcessing(false); }, 1500);
 
             triggerFlash('red');
-            showToast('⚠️ كود QR غير صالح — ' + TENANT_CONFIG.QR_INVALID_MESSAGE, 'error');
+            showToast('كود QR غير صالح — ' + TENANT_CONFIG.QR_INVALID_MESSAGE, 'error');
             if (!isMuted) playBeep(300, 150, 0.2);
             return;
         }
 
-        const { childId } = parsed;
+        const { childId: scannedChildId } = parsed;
         const now = Date.now();
 
-        // Duplicate check
-        if (scannedIdsRef.current.has(childId)) {
-            scanLockRef.current = true;
-            setIsProcessing(true);
-            setTimeout(() => { scanLockRef.current = false; setIsProcessing(false); }, 1500);
+        scanLockRef.current = true;
+        setIsProcessing(true);
 
+        // Resolve canonical child (following `mergedIntoCode` / `aliasIds` redirect!)
+        const { resolvedChildId, name, gender, redirectedFrom } = await resolveChildName(scannedChildId);
+
+        if (scannedIdsRef.current.has(resolvedChildId) || scannedIdsRef.current.has(scannedChildId)) {
+            setTimeout(() => { scanLockRef.current = false; setIsProcessing(false); }, 1500);
             triggerFlash('amber');
-            showToast(`⚠️ تم مسح هذا المخدوم بالفعل`, 'warning');
+            showToast(`تم مسح هذا المخدوم بالفعل (${name})`, 'warning');
             if (!isMuted) playBeep(400, 120, 0.2);
             return;
         }
 
-        // Apply lock immediately to prevent double-scans of the same card during DB resolution
-        scanLockRef.current = true;
-        setIsProcessing(true);
-        
-        // Add to scanned set early to prevent duplicate reads passing the check above
-        scannedIdsRef.current.add(childId);
+        scannedIdsRef.current.add(resolvedChildId);
+        scannedIdsRef.current.add(scannedChildId);
 
-        // ✅ New successful scan — resolve name from Dexie
-        const { name, gender } = await resolveChildName(childId);
-        
-        setScannedList(prev => [{ childId, raw: parsed.raw, name, gender, timestamp: now }, ...prev]);
+        setScannedList(prev => [{ childId: resolvedChildId, raw: parsed.raw, name, gender, redirectedFrom, timestamp: now }, ...prev]);
         triggerFlash('green');
-        showToast(`✅ ${name}`, 'success');
+        showToast(redirectedFrom ? `${name} (تحويل تلقائي للكود الرسمي)` : name, 'success');
         if (!isMuted) playSuccessChime();
 
-        // Release lock after 1500ms cooldown
-        setTimeout(() => { 
-            scanLockRef.current = false; 
+        setTimeout(() => {
+            scanLockRef.current = false;
             setIsProcessing(false);
         }, 1500);
     }, [isMuted, triggerFlash, showToast, resolveChildName]);
@@ -239,14 +268,14 @@ export default function useQrScanner() {
             setIsActive(true);
         } catch (err) {
             console.error('Camera start error:', err);
-            let errorMsg = '❌ حصلت مشكلة مع الكاميرا.';
+            let errorMsg = ' حصلت مشكلة مع الكاميرا.';
 
             if (err.name === 'NotAllowedError' || err.message?.includes('Permission')) {
-                errorMsg = '🚫 تم رفض إذن الكاميرا. من فضلك اسمح بالوصول للكاميرا من إعدادات المتصفح وحاول تاني.';
+                errorMsg = ' تم رفض إذن الكاميرا. من فضلك اسمح بالوصول للكاميرا من إعدادات المتصفح وحاول تاني.';
             } else if (err.name === 'NotFoundError' || err.message?.includes('Requested device not found')) {
-                errorMsg = '📵 مفيش كاميرا متاحة على الجهاز ده.';
+                errorMsg = ' مفيش كاميرا متاحة على الجهاز ده.';
             } else if (err.name === 'NotReadableError' || err.message?.includes('Could not start')) {
-                errorMsg = '📸 الكاميرا مستخدمة من تطبيق تاني. قفل التطبيقات التانية وحاول تاني.';
+                errorMsg = ' الكاميرا مستخدمة من تطبيق تاني. قفل التطبيقات التانية وحاول تاني.';
             }
 
             setCameraError(errorMsg);

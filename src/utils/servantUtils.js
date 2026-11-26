@@ -1,7 +1,7 @@
 import { normalizeArabicName } from './nameUtils';
 
 /**
- * 🛡️ Cleans a phone number by removing spaces, dashes, and country prefixes for comparison.
+ * Cleans a phone number by removing spaces, dashes, and country prefixes for comparison.
  * 
  * @param {string|number} phone 
  * @returns {string}
@@ -17,7 +17,7 @@ export function cleanPhoneNumber(phone) {
 }
 
 /**
- * 👑 Builds a multi-key canonical index for a list of servants.
+ * Builds a multi-key canonical index for a list of servants.
  * Allows instant O(1) resolution by:
  * - UID
  * - ID

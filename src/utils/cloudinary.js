@@ -1,58 +1,69 @@
-import { 
-    compressImageToBase64, 
-    cropAndNormalizeAvatar, 
-    getAvatarUrl, 
+import {
+    compressImageToBase64,
+    cropAndNormalizeAvatar,
+    getAvatarUrl,
     getRawCloudinaryUrl,
-    ensureExcelSafeImage, 
-    sanitizeExcelRow, 
-    repairAllExistingImages 
+    getServantRawPhoto,
+    getServantPhotoUrl,
+    ensureExcelSafeImage,
+    sanitizeExcelRow,
+    repairAllExistingImages
 } from './imageUtils';
 
-export { 
-    compressImageToBase64, 
-    cropAndNormalizeAvatar, 
-    getAvatarUrl, 
+export {
+    compressImageToBase64,
+    cropAndNormalizeAvatar,
+    getAvatarUrl,
     getRawCloudinaryUrl,
-    ensureExcelSafeImage, 
-    sanitizeExcelRow, 
-    repairAllExistingImages 
+    getServantRawPhoto,
+    getServantPhotoUrl,
+    ensureExcelSafeImage,
+    sanitizeExcelRow,
+    repairAllExistingImages
 };
 
 /**
- * Uploads an image to Cloudinary with an aggressive 1:1 face-cropped Base64 offline-first fallback.
- * 
- * 1. Always crops & normalizes image first to a 1:1 face-centered square (< 30,000 chars).
- * 2. If offline, immediately returns the compressed 1:1 Base64 Data URI without throwing.
- * 3. Tries uploading to Cloudinary with an 8s timeout.
- * 4. Injects face-centering AI transformations (c_thumb,g_face,w_400,h_400) onto the returned URL.
- * 5. If Cloudinary fails or times out, immediately falls back to the compressed 1:1 Base64 Data URI.
- * 6. Strictly enforces https:// on all returned URLs.
- * 
- * @param {File|Blob|string} file - The file, blob, or data URL to upload
+ * Uploads a crisp, high-quality image (max 800x800 @ 0.85 quality) to Cloudinary,
+ * returning the clean raw HTTPS Cloudinary URL (NO `c_thumb` distortion!).
+ * Falls back cleanly to a compact offline Base64 Data URI if offline or on network failure,
+ * which is later upgraded to Cloudinary automatically via `upgradeDataUriToCloudinary`.
+ *
+ * @param {File|Blob|string} file
  * @param {string} resourceType - 'auto' | 'image' | 'raw'
- * @returns {Promise<string>} The Cloudinary secure_url or compressed 1:1 Base64 Data URI
+ * @returns {Promise<string>}
  */
 export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
     const isRawFile = resourceType === 'raw' || (file instanceof File && !file.type?.startsWith('image/'));
 
-    let base64Fallback = null;
+    let preparedHighRes = null;
+    let offlineFallback = null;
     let fileToUpload = file;
 
-    // 1. Aggressively crop and normalize to 1:1 square face-centered image first (400x400, length <= 30000)
     if (!isRawFile) {
         try {
-            base64Fallback = await compressImageToBase64(file, 400, 400, 0.65, 'image/webp');
-            // Cloudinary's upload API natively accepts Base64 Data URI strings in the file parameter!
-            fileToUpload = base64Fallback;
+            // Crisp 800x800 @ 0.85 quality for Cloudinary storage (sharp faces, fast upload)
+            preparedHighRes = await compressImageToBase64(file, 800, 800, 0.85, 'image/jpeg');
+            fileToUpload = preparedHighRes;
         } catch (compErr) {
-            console.warn('⚠️ [Cloudinary] Image pre-compression warning:', compErr?.message);
+            console.warn('[Cloudinary] High-res prep warning:', compErr?.message);
         }
     }
 
-    // 2. Offline check: immediately return compressed 1:1 Base64 without blocking the user
+    const buildOfflineFallback = async () => {
+        if (offlineFallback) return offlineFallback;
+        try {
+            offlineFallback = await compressImageToBase64(preparedHighRes || file, 480, 480, 0.72, 'image/jpeg');
+            return offlineFallback;
+        } catch (_) {
+            return preparedHighRes;
+        }
+    };
+
     if (!navigator.onLine) {
-        console.log('ℹ️ [Cloudinary] Device is offline. Using local 1:1 Base64 image fallback.');
-        if (base64Fallback) return base64Fallback;
+        if (!isRawFile) {
+            const fb = await buildOfflineFallback();
+            if (fb) return fb;
+        }
         throw new Error('لا يوجد اتصال بالإنترنت');
     }
 
@@ -60,8 +71,10 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
     const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET;
 
     if (!cloudName || !uploadPreset) {
-        console.warn('⚠️ [Cloudinary] Credentials missing in .env. Falling back to compressed Base64.');
-        if (base64Fallback) return base64Fallback;
+        if (!isRawFile) {
+            const fb = await buildOfflineFallback();
+            if (fb) return fb;
+        }
         throw new Error('Cloudinary credentials are not configured in .env');
     }
 
@@ -69,10 +82,9 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
     formData.append('file', fileToUpload);
     formData.append('upload_preset', uploadPreset);
 
-    // 3. Try uploading to Cloudinary with an 8-second timeout for weak networks
     try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const timeoutId = setTimeout(() => controller.abort(), 15000);
 
         const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`, {
             method: 'POST',
@@ -89,19 +101,35 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
         const rawUrl = data.secure_url || data.url;
         if (!rawUrl) throw new Error('Cloudinary response missing URL');
 
-        // Strictly enforce https:// to prevent Mixed Content blocks and apply face-centering URL transform
         const secureUrl = rawUrl.replace(/^http:\/\//i, 'https://');
-        return isRawFile ? secureUrl : getAvatarUrl(secureUrl);
-
+        return isRawFile ? secureUrl : getRawCloudinaryUrl(secureUrl);
     } catch (error) {
-        console.warn('⚠️ [Cloudinary] Upload failed/timed out, seamlessly falling back to Base64:', error?.message);
-
-        // Crucial: Return compressed 1:1 Base64 without throwing or blocking user
-        if (base64Fallback) {
-            return base64Fallback;
+        console.warn('[Cloudinary] Upload failed/timed out, using offline Base64 fallback:', error?.message);
+        if (!isRawFile) {
+            const fb = await buildOfflineFallback();
+            if (fb) return fb;
         }
-
-        // For raw non-image documents (e.g. PDF curriculum upload), re-throw so admin is notified
         throw error;
     }
+};
+
+/**
+ * Upgrades an offline Base64 Data URI (`data:image/...`) to a persistent Cloudinary HTTPS URL
+ * during background sync (matching `avabarsom`'s `upgradeDataUriToCloudinary` pattern).
+ *
+ * @param {string} dataUri
+ * @returns {Promise<{ upgraded: boolean, url: string }>}
+ */
+export const upgradeDataUriToCloudinary = async (dataUri) => {
+    const trimmed = String(dataUri || '').trim();
+    if (!trimmed.startsWith('data:image/') || trimmed.startsWith('data:image/svg+xml') || !navigator.onLine) {
+        return { upgraded: false, url: trimmed };
+    }
+    try {
+        const uploaded = await uploadImageToCloudinary(trimmed, 'image');
+        if (uploaded && uploaded.startsWith('https://')) {
+            return { upgraded: true, url: getRawCloudinaryUrl(uploaded) };
+        }
+    } catch (_) {}
+    return { upgraded: false, url: trimmed };
 };

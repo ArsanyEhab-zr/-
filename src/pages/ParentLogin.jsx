@@ -1,327 +1,358 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { db } from '../db/database';
-import { ShieldAlert, Key, Phone, User, LogIn, Loader2 } from 'lucide-react';
+import { ShieldAlert, Phone, LogIn, Loader2, ArrowRight, ShieldCheck, Church, Download } from 'lucide-react';
 import { firestore } from '../db/firebase';
-import { collection, getDocs, collectionGroup, getDoc, doc } from 'firebase/firestore';
+import { collection, getDocs, getDoc, doc } from 'firebase/firestore';
 import { decryptData } from '../encryption';
+import { TENANT_CONFIG, getActiveLogoUrl, isParentEdition } from '../config/tenantConfig';
+import { getAllConfiguredOsras } from '../utils/nameUtils';
+import { isActiveChildRecord } from '../utils/activeChildrenFilter';
+import { handleImageError } from '../utils/imageUtils';
+
+function normalizePhoneDigits(val) {
+    return String(val || '').replace(/\D/g, '');
+}
+
+function matchesChildIdentity(candidate, cleanInputUpper, cleanPhone) {
+    if (!candidate) return false;
+
+    const cleanCode = cleanInputUpper.replace(/^KHD:/, '').trim();
+    const idStr = String(candidate.id || '').trim().toUpperCase();
+    const codeStr = String(candidate.code || '').trim().toUpperCase();
+    const qrStr = String(candidate.qrId || '').trim().toUpperCase();
+    const aliases = Array.isArray(candidate.aliasIds)
+        ? candidate.aliasIds.map(a => String(a || '').trim().toUpperCase())
+        : [];
+
+    const matchesId = cleanCode.length >= 3 && (
+        idStr === cleanCode ||
+        codeStr === cleanCode ||
+        (qrStr && qrStr === cleanCode) ||
+        aliases.includes(cleanCode) ||
+        idStr.endsWith(cleanCode) ||
+        codeStr.endsWith(cleanCode)
+    );
+
+    const phones = [candidate.phone, candidate.motherPhone, candidate.fatherPhone, candidate.childPhone]
+        .map(normalizePhoneDigits)
+        .filter(Boolean);
+
+    const matchesPhone = cleanPhone.length >= 7 && phones.some(p => p.includes(cleanPhone) || cleanPhone.includes(p));
+    return matchesId || matchesPhone;
+}
 
 export default function ParentLogin() {
     const navigate = useNavigate();
+    const standaloneParent = isParentEdition();
     const [classes, setClasses] = useState([]);
-    const [selectedClass, setSelectedClass] = useState('');
-    const [phoneNumber, setPhoneNumber] = useState('');
+    const [selectedClassKey, setSelectedClassKey] = useState('');
+    const [credential, setCredential] = useState('');
     const [isLoading, setIsLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState('');
+    const [deferredPrompt, setDeferredPrompt] = useState(null);
 
     useEffect(() => {
-        // Fetch classes from local settings or Firestore
+        if (localStorage.getItem('parentChildId')) {
+            navigate('/parent-dashboard', { replace: true });
+            return;
+        }
+
+        const onBeforeInstall = (e) => {
+            e.preventDefault();
+            setDeferredPrompt(e);
+        };
+        const onInstalled = () => setDeferredPrompt(null);
+        window.addEventListener('beforeinstallprompt', onBeforeInstall);
+        window.addEventListener('appinstalled', onInstalled);
+
         const fetchClasses = async () => {
-            let loadedClasses = [];
-            
-            // Try local first
-            const savedSettings = localStorage.getItem('appSettings');
-            if (savedSettings) {
+            let loaded = [];
+
+            if (navigator.onLine) {
                 try {
-                    const parsed = JSON.parse(savedSettings);
-                    if (parsed.services) {
-                        parsed.services.forEach(srv => {
-                            if (srv.osras) {
-                                srv.osras.forEach(osra => {
-                                    loadedClasses.push({ name: osra.name, syncKey: osra.syncKey });
-                                });
-                            }
-                        });
+                    const mainSnap = await getDoc(doc(firestore, 'System', 'mainConfig'));
+                    if (mainSnap.exists()) {
+                        const data = mainSnap.data() || {};
+                        const osras = getAllConfiguredOsras(data);
+                        loaded = osras.map(o => ({
+                            name: o.name,
+                            syncKey: String(o.syncKey).trim(),
+                            serviceName: o.serviceName || ''
+                        }));
+                        try {
+                            const localSaved = JSON.parse(localStorage.getItem('appSettings') || '{}');
+                            localStorage.setItem('appSettings', JSON.stringify({
+                                ...localSaved,
+                                services: data.services || localSaved.services || []
+                            }));
+                        } catch {
+                            // ignore storage write failures
+                        }
                     }
-                } catch (e) {
-                    console.error(e);
+                } catch (err) {
+                    console.warn('[ParentLogin] Firestore mainConfig fallback:', err?.message);
                 }
             }
 
-            // Fallback to Firestore if empty and online
-            if (loadedClasses.length === 0 && navigator.onLine) {
-                try {
-                    const querySnapshot = await getDocs(collection(firestore, "System"));
-                    querySnapshot.forEach(doc => {
-                        const data = doc.data();
-                        if (data.services) {
-                            data.services.forEach(srv => {
-                                if (srv.osras) {
-                                    srv.osras.forEach(osra => {
-                                        loadedClasses.push({ name: osra.name, syncKey: osra.syncKey });
-                                    });
-                                }
-                            });
-                        }
-                    });
-                } catch (e) {
-                    console.error("Error fetching classes from Firestore:", e);
-                }
+            if (loaded.length === 0) {
+                const localOsras = getAllConfiguredOsras();
+                loaded = localOsras.map(o => ({
+                    name: o.name,
+                    syncKey: String(o.syncKey).trim(),
+                    serviceName: o.serviceName || ''
+                }));
             }
-            
-            // Remove duplicates
-            const uniqueClasses = Array.from(new Set(loadedClasses.map(c => c.name)))
-                .map(name => loadedClasses.find(c => c.name === name));
-            
-            setClasses(uniqueClasses);
+
+            const uniqueByKey = [];
+            const seen = new Set();
+            for (const c of loaded) {
+                if (!c.syncKey || seen.has(c.syncKey)) continue;
+                seen.add(c.syncKey);
+                uniqueByKey.push(c);
+            }
+            setClasses(uniqueByKey);
         };
+
         fetchClasses();
-    }, []);
+
+        return () => {
+            window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+            window.removeEventListener('appinstalled', onInstalled);
+        };
+    }, [navigate]);
+
+    const handleInstallClick = async () => {
+        if (deferredPrompt) {
+            deferredPrompt.prompt();
+            const { outcome } = await deferredPrompt.userChoice;
+            if (outcome === 'accepted') setDeferredPrompt(null);
+        }
+    };
 
     const handleLogin = async (e) => {
         e.preventDefault();
         setErrorMsg('');
-        setIsLoading(true);
 
-        const rawInput = phoneNumber.trim();
-        const cleanPhone = rawInput.replace(/\D/g, '');
-        const cleanIdUpper = rawInput.toUpperCase();
+        const rawInput = credential.trim();
+        if (!selectedClassKey) {
+            setErrorMsg('يرجى اختيار الفصل أولاً.');
+            return;
+        }
+        if (!rawInput) {
+            setErrorMsg('يرجى إدخال رقم الهاتف المسجل أو كود الكارنيه.');
+            return;
+        }
+
+        setIsLoading(true);
+        const cleanPhone = normalizePhoneDigits(rawInput);
+        const cleanUpper = rawInput.toUpperCase();
+        const targetClass = classes.find(c => c.syncKey === selectedClassKey) || { name: selectedClassKey, syncKey: selectedClassKey };
 
         try {
-            const targetClass = classes.find(c => c.name === selectedClass);
-            if (!targetClass) {
-                setErrorMsg('الفصل المختار غير صالح.');
+            let match = null;
+            let allClassDocs = [];
+
+            // 1. Online Firestore query for the chosen class (source of truth)
+            if (navigator.onLine) {
+                try {
+                    const snap = await getDocs(collection(firestore, 'Osras', targetClass.syncKey, 'children'));
+                    for (const docSnap of snap.docs) {
+                        if (docSnap.id === '_placeholder') continue;
+                        const data = docSnap.data();
+                        if (!data) continue;
+                        const decrypted = data.payload ? decryptData(data.payload) : data;
+                        if (!decrypted) continue;
+                        allClassDocs.push({
+                            ...decrypted,
+                            id: String(decrypted.id || docSnap.id).trim(),
+                            syncKey: String(decrypted.syncKey || targetClass.syncKey).trim()
+                        });
+                    }
+                } catch (err) {
+                    console.warn('[ParentLogin] Online query failed, checking offline cache:', err?.message);
+                }
+            }
+
+            // 2. Fallback to local Dexie if offline or empty
+            if (allClassDocs.length === 0) {
+                const localKids = await db.children.where('syncKey').equals(targetClass.syncKey).toArray();
+                allClassDocs = localKids;
+            }
+
+            // Prefer active records first
+            const activeDocs = allClassDocs.filter(isActiveChildRecord);
+            match = activeDocs.find(c => matchesChildIdentity(c, cleanUpper, cleanPhone)) || null;
+
+            // If parent entered an archived duplicate code (mergedIntoCode), redirect cleanly to official active record!
+            if (!match) {
+                const archivedHit = allClassDocs.find(c => c && c.mergedIntoCode && matchesChildIdentity(c, cleanUpper, cleanPhone));
+                if (archivedHit && archivedHit.mergedIntoCode) {
+                    const officialId = String(archivedHit.mergedIntoCode).trim().toUpperCase();
+                    match = activeDocs.find(c => String(c.id || '').trim().toUpperCase() === officialId) || null;
+                }
+            }
+
+            if (!match) {
+                setErrorMsg('لم يتم العثور على مخدوم مسجل بهذا الرقم أو الكود في هذا الفصل.');
                 setIsLoading(false);
                 return;
             }
 
-            let match = null;
+            const resolvedSyncKey = String(match.syncKey || targetClass.syncKey).trim();
+            const resolvedClassName = targetClass.name || match.osraName || resolvedSyncKey;
 
-            // 1. If offline, try to find child in local Dexie database
-            if (!navigator.onLine) {
-                const localChildren = await db.children.where('syncKey').equals(targetClass.syncKey).toArray();
-                match = localChildren.find(c => {
-                    const idMatch = cleanIdUpper && String(c.id).trim().toUpperCase() === cleanIdUpper;
-                    const cPhone = c.phone ? String(c.phone).replace(/\D/g, '') : '';
-                    const mPhone = c.motherPhone ? String(c.motherPhone).replace(/\D/g, '') : '';
-                    const fPhone = c.fatherPhone ? String(c.fatherPhone).replace(/\D/g, '') : '';
-                    const pPhone = c.childPhone ? String(c.childPhone).replace(/\D/g, '') : '';
-                    const phoneMatch = cleanPhone && (
-                        (cPhone && cPhone.includes(cleanPhone)) ||
-                        (mPhone && mPhone.includes(cleanPhone)) ||
-                        (fPhone && fPhone.includes(cleanPhone)) ||
-                        (pPhone && pPhone.includes(cleanPhone))
-                    );
-                    return idMatch || phoneMatch;
-                });
+            localStorage.setItem('parentChildId', String(match.id));
+            localStorage.setItem('parentChildName', match.name || 'المخدوم');
+            localStorage.setItem('parentSyncKey', resolvedSyncKey);
+            localStorage.setItem('parentClassName', resolvedClassName);
 
-                if (match) {
-                    localStorage.setItem('parentChildId', match.id);
-                    localStorage.setItem('parentChildName', match.name);
-                    localStorage.setItem('parentSyncKey', match.syncKey);
-                    localStorage.setItem('parentClassName', selectedClass);
-                    navigate('/parent-dashboard');
-                    return;
-                } else {
-                    setErrorMsg('لا يوجد اتصال بالإنترنت، ولم يتم العثور على بيانات المخدوم محلياً.');
-                    setIsLoading(false);
-                    return;
-                }
-            }
-
-            // 2. Query target class children collection first (fastest and most specific)
-            let docsToScan = [];
+            // Cache child locally in Dexie for instant offline loading
             try {
-                const classSnap = await getDocs(collection(firestore, 'Osras', targetClass.syncKey, 'children'));
-                docsToScan = classSnap.docs || [];
-            } catch (_) {}
-
-            // Fallback to collectionGroup if class query yielded nothing
-            if (docsToScan.length === 0) {
-                const groupSnap = await getDocs(collectionGroup(firestore, 'children'));
-                docsToScan = groupSnap.docs || [];
-            }
-
-            // 3. Loop and decrypt each child document to search for a match
-            for (const docSnap of docsToScan) {
-                const data = docSnap.data();
-                if (data && docSnap.id !== '_placeholder') {
-                    const decrypted = data.payload ? decryptData(data.payload) : data;
-                    if (decrypted) {
-                        const docSyncKey = docSnap.ref.parent?.parent?.id || targetClass.syncKey;
-                        const childSyncKey = decrypted.syncKey || docSyncKey;
-
-                        const matchesClass = childSyncKey === targetClass.syncKey || 
-                                             decrypted.className === selectedClass || 
-                                             decrypted.osraName === selectedClass;
-
-                        if (matchesClass) {
-                            const childDocId = String(decrypted.id || docSnap.id).trim().toUpperCase();
-                            const matchesId = cleanIdUpper && childDocId === cleanIdUpper;
-
-                            const legacyPhone = decrypted.phone ? String(decrypted.phone).trim().replace(/\D/g, '') : '';
-                            const motherPhone = decrypted.motherPhone ? String(decrypted.motherPhone).trim().replace(/\D/g, '') : '';
-                            const fatherPhone = decrypted.fatherPhone ? String(decrypted.fatherPhone).trim().replace(/\D/g, '') : '';
-                            const personalPhone = decrypted.childPhone ? String(decrypted.childPhone).trim().replace(/\D/g, '') : '';
-
-                            const matchesPhone = cleanPhone &&
-                                ((legacyPhone && legacyPhone.includes(cleanPhone)) ||
-                                (motherPhone && motherPhone.includes(cleanPhone)) ||
-                                (fatherPhone && fatherPhone.includes(cleanPhone)) ||
-                                (personalPhone && personalPhone.includes(cleanPhone)));
-
-                            if (matchesId || matchesPhone) {
-                                match = {
-                                    id: decrypted.id || docSnap.id,
-                                    name: decrypted.name,
-                                    syncKey: childSyncKey,
-                                    ...decrypted
-                                };
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (match) {
-                // 4. Save matching details to localStorage
-                localStorage.setItem('parentChildId', match.id);
-                localStorage.setItem('parentChildName', match.name);
-                localStorage.setItem('parentSyncKey', match.syncKey);
-                localStorage.setItem('parentClassName', selectedClass);
-
-                // 5. Save FULL child record locally to Dexie for offline dashboards
                 await db.children.put({
                     ...match,
                     id: String(match.id),
-                    name: match.name,
-                    syncKey: match.syncKey,
-                    className: selectedClass,
-                    isDirty: false,
-                    isDeleted: false
+                    syncKey: resolvedSyncKey,
+                    className: resolvedClassName,
+                    isDeleted: false,
+                    deleted: false,
+                    isDirty: false
                 });
-
-                // 6. Fetch child's attendance from Firestore and save locally
-                try {
-                    const attendanceSnapshot = await getDocs(collection(firestore, 'Osras', match.syncKey, 'attendance'));
-                    const localAttendanceRecords = [];
-                    attendanceSnapshot.forEach(docSnap => {
-                        const data = docSnap.data();
-                        if (data && data.payload) {
-                            const record = decryptData(data.payload);
-                            if (record && String(record.childId) === String(match.id)) {
-                                localAttendanceRecords.push({ ...record, id: docSnap.id, syncKey: match.syncKey, isDirty: false, isDeleted: false });
-                            }
-                        } else if (data) {
-                            if (String(data.childId) === String(match.id)) {
-                                localAttendanceRecords.push({ ...data, id: docSnap.id, syncKey: match.syncKey, isDirty: false, isDeleted: false });
-                            }
-                        }
-                    });
-                    if (localAttendanceRecords.length > 0) {
-                        await db.attendance.bulkPut(localAttendanceRecords);
-                    }
-                } catch (attErr) {
-                    console.error("Error fetching child attendance:", attErr);
-                }
-
-                // 7. Fetch child's exam grades from Firestore and save locally
-                try {
-                    const examsSnapshot = await getDocs(collection(firestore, 'Osras', match.syncKey, 'exams'));
-                    for (const examDoc of examsSnapshot.docs) {
-                        try {
-                            const gradeSnap = await getDoc(doc(firestore, 'Osras', match.syncKey, 'exams', examDoc.id, 'grades', String(match.id)));
-                            if (gradeSnap.exists()) {
-                                const gData = gradeSnap.data();
-                                const decryptedGrade = gData.payload ? decryptData(gData.payload) : gData;
-                                if (decryptedGrade) {
-                                    await db.grades.put({
-                                        childId: String(match.id),
-                                        examId: examDoc.id,
-                                        examName: decryptedGrade.examName || examDoc.data()?.examName || 'امتحان',
-                                        maxGrade: decryptedGrade.maxGrade || examDoc.data()?.maxGrade || 100,
-                                        grade: decryptedGrade.grade,
-                                        date: decryptedGrade.date || examDoc.data()?.date || '',
-                                        syncKey: match.syncKey,
-                                        isDirty: false
-                                    });
-                                }
-                            }
-                        } catch (_) {}
-                    }
-                } catch (grdErr) {
-                    console.error("Error fetching child grades:", grdErr);
-                }
-
-                // Redirect to parent dashboard
-                navigate('/parent-dashboard');
-            } else {
-                setErrorMsg('لم يتم العثور على مخدوم مسجل بهذا الكود أو الرقم في هذا الفصل.');
+            } catch {
+                // non-fatal
             }
-        } catch (error) {
-            console.error(error);
-            setErrorMsg('حدث خطأ أثناء الاتصال بالسيرفر. حاول مرة أخرى.');
-        }
 
-        setIsLoading(false);
+            navigate('/parent-dashboard', { replace: true });
+        } catch (err) {
+            console.error('[ParentLogin] Login error:', err);
+            setErrorMsg('حدث خطأ أثناء التحقق من البيانات، يرجى المحاولة مرة أخرى.');
+        } finally {
+            setIsLoading(false);
+        }
     };
 
     return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 font-sans" dir="rtl">
-            <div className="bg-white p-8 rounded-[2.5rem] shadow-2xl border border-slate-100 max-w-sm w-full relative overflow-hidden">
-                <div className="absolute top-0 right-0 w-full h-2 bg-gradient-to-r from-blue-500 to-indigo-600"></div>
-                
-                <div className="text-center mb-8">
-                    <div className="w-20 h-20 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-4 border border-blue-100 shadow-sm">
-                        <User size={36} strokeWidth={1.5} />
+        <main className="min-h-screen coptic-cream-surface flex flex-col items-center justify-center p-4 gap-4 font-sans" dir="rtl">
+            <div className="coptic-card rounded-[2rem] shadow-2xl border-2 border-[#DFC48F] max-w-md w-full overflow-hidden animate-card-enter">
+                {/* Warm Royal Header Banner */}
+                <div
+                    className="p-6 text-center text-white relative"
+                    style={{ background: 'linear-gradient(135deg, #162447 0%, #0369A1 68%, #C8942E 100%)' }}
+                >
+                    {!standaloneParent && (
+                        <button
+                            type="button"
+                            onClick={() => navigate('/login')}
+                            aria-label="العودة"
+                            className="absolute top-4 right-4 w-9 h-9 rounded-full bg-white/15 border border-white/25 flex items-center justify-center hover:bg-white/25 transition-colors cursor-pointer"
+                        >
+                            <ArrowRight size={18} />
+                        </button>
+                    )}
+
+                    <div className="w-24 h-24 rounded-full bg-white p-1.5 mx-auto mb-3 shadow-lg border-2 border-amber-300/85 overflow-hidden">
+                        <img
+                            src={getActiveLogoUrl('parent')}
+                            alt={TENANT_CONFIG.APP_NAME}
+                            onError={handleImageError}
+                            className="w-full h-full object-contain rounded-full"
+                        />
                     </div>
-                    <h2 className="text-2xl font-black text-slate-800">دخول أولياء الأمور</h2>
-                    <p className="text-sm font-bold text-slate-500 mt-2">تابع حضور وتقييمات مخدومك بسهولة</p>
+                    <h1 className="font-calligraphic text-2xl font-black text-amber-100">بوابة ولي الأمر والمخدوم</h1>
+                    <p className="text-xs font-bold text-sky-100 mt-1">{TENANT_CONFIG.APP_NAME}</p>
+                    <p className="text-[11px] font-bold text-amber-200/95 mt-1">{TENANT_CONFIG.CHURCH_NAME}</p>
                 </div>
 
-                {errorMsg && (
-                    <div className="bg-red-50 text-red-600 p-3 rounded-xl text-sm font-bold mb-4 flex items-center gap-2 border border-red-100">
-                        <ShieldAlert size={16} /> {errorMsg}
-                    </div>
-                )}
-
-                <form onSubmit={handleLogin} className="space-y-5">
-                    <div className="space-y-1">
-                        <label className="text-xs font-bold text-slate-600 ml-1">اختر الفصل *</label>
-                        <select 
-                            value={selectedClass} 
-                            onChange={(e) => setSelectedClass(e.target.value)}
-                            className="w-full p-4 bg-slate-50 border border-slate-200 rounded-2xl font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                            required
-                        >
-                            <option value="" disabled>-- اختر الفصل --</option>
-                            {classes.map((c, i) => (
-                                <option key={i} value={c.name || ''}>{c.name}</option>
-                            ))}
-                        </select>
-                    </div>
-
-                    <div className="space-y-1">
-                        <label className="text-xs font-bold text-slate-600 ml-1">كود المخدوم أو رقم التليفون المسجل *</label>
-                        <div className="relative">
-                            <Phone className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-                            <input 
-                                type="text" 
-                                value={phoneNumber}
-                                onChange={(e) => setPhoneNumber(e.target.value)}
-                                placeholder="مثال: 2026-B-0012 أو 01xxxxxxxxx"
-                                className="w-full pl-10 pr-4 py-4 bg-slate-50 border border-slate-200 rounded-2xl font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                required
-                            />
+                <div className="p-6 sm:p-7">
+                    {errorMsg && (
+                        <div className="bg-rose-50 text-rose-700 p-3.5 rounded-2xl text-xs sm:text-sm font-bold mb-4 flex items-center gap-2 border border-rose-200">
+                            <ShieldAlert size={17} className="shrink-0" />
+                            <span>{errorMsg}</span>
                         </div>
+                    )}
+
+                    <form onSubmit={handleLogin} className="space-y-4">
+                        <div className="space-y-1.5">
+                            <label className="block text-xs font-black text-[#6E5329]">اختر الفصل / الأسرة</label>
+                            <select
+                                value={selectedClassKey}
+                                onChange={(e) => setSelectedClassKey(e.target.value)}
+                                className="w-full p-3.5 coptic-cream-input rounded-2xl font-bold text-sm"
+                                required
+                            >
+                                <option value="" disabled>-- اختر الفصل --</option>
+                                {classes.map((c) => (
+                                    <option key={c.syncKey} value={c.syncKey}>
+                                        {c.name}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <label className="block text-xs font-black text-[#6E5329]">رقم الهاتف المسجل أو كود الكارنيه</label>
+                            <div className="relative">
+                                <Phone className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#8C621E]" size={18} />
+                                <input
+                                    type="text"
+                                    value={credential}
+                                    onChange={(e) => setCredential(e.target.value)}
+                                    placeholder="01xxxxxxxxx أو 2026-B-xxxx"
+                                    className="w-full pl-10 pr-4 py-3.5 coptic-cream-input rounded-2xl font-bold text-sm"
+                                    dir="auto"
+                                    required
+                                />
+                            </div>
+                        </div>
+
+                        <button
+                            type="submit"
+                            disabled={isLoading}
+                            className="w-full bg-linear-to-l from-[#1B2A59] via-[#0369A1] to-[#1B2A59] hover:opacity-95 text-amber-100 py-3.5 rounded-2xl font-black text-sm sm:text-base shadow-lg border border-amber-400/35 active:scale-[0.99] transition-all flex justify-center items-center gap-2 cursor-pointer disabled:opacity-60"
+                        >
+                            {isLoading ? (
+                                <Loader2 className="animate-spin" size={20} />
+                            ) : (
+                                <>
+                                    <LogIn size={18} />
+                                    <span>عرض سجل الحضور والنتائج</span>
+                                </>
+                            )}
+                        </button>
+                    </form>
+
+                    {deferredPrompt && (
+                        <button
+                            type="button"
+                            onClick={handleInstallClick}
+                            className="mt-4 w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shadow-md flex items-center justify-center gap-2 transition-all cursor-pointer"
+                        >
+                            <Download size={16} />
+                            <span>تثبيت بوابة ولي الأمر على الهاتف</span>
+                        </button>
+                    )}
+
+                    <div className="mt-5 pt-4 border-t border-[#E5D3B3] flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-[#6E5329]">
+                        <Link to="/privacy-policy" className="inline-flex items-center gap-1 hover:text-[#1B2A59] transition-colors">
+                            <ShieldCheck size={13} className="text-[#C8942E]" /> سياسة الخصوصية
+                        </Link>
+                        {!standaloneParent && (
+                            <button
+                                type="button"
+                                onClick={() => navigate('/login', { replace: true })}
+                                className="text-[#1B2A59] hover:text-[#C8942E] underline font-black cursor-pointer"
+                            >
+                                دخول الخدام والإدارة
+                            </button>
+                        )}
                     </div>
-
-                    <button 
-                        type="submit" 
-                        disabled={isLoading}
-                        className="w-full bg-blue-600 text-white py-4 rounded-2xl font-black text-lg shadow-lg shadow-blue-500/30 hover:bg-blue-700 active:scale-95 transition-all flex justify-center items-center gap-2"
-                    >
-                        {isLoading ? <Loader2 className="animate-spin" size={24} /> : <><LogIn size={20} /> دخول للوحة المتابعة</>}
-                    </button>
-                </form>
-
-                <div className="mt-6 text-center">
-                    <button onClick={() => navigate('/login')} className="text-xs font-bold text-slate-400 hover:text-slate-600 underline">
-                        هل أنت خادم؟ الدخول من هنا
-                    </button>
                 </div>
             </div>
-        </div>
+
+            <p className="text-center text-[11px] font-bold text-[#6E5329] flex items-center gap-1.5">
+                <Church size={13} className="text-[#C8942E]" />
+                <span>{TENANT_CONFIG.APP_NAME}</span>
+            </p>
+        </main>
     );
 }

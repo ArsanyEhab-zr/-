@@ -5,14 +5,15 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import { QRCodeCanvas } from 'qrcode.react';
 import {
-    ArrowRight, Printer, Users, Search, Filter,
+    ArrowRight, Printer, Users, User, Search, Filter,
     QrCode, CreditCard, ChevronDown, Download
 } from 'lucide-react';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { resolveChildClassInfo, getAllConfiguredOsras } from '../utils/nameUtils';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 
 // ─────────────────────────────────────────────
-// 🎴 QR ID Card Generator
+// QR ID Card Generator
 // ─────────────────────────────────────────────
 export default function QrCardGenerator() {
     const navigate = useNavigate();
@@ -24,10 +25,14 @@ export default function QrCardGenerator() {
     const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
 
-    const children = useLiveQuery(() => {
-        if (isMaster) return db.children.toArray();
+    const children = useLiveQuery(async () => {
+        if (isMaster) {
+            const allKids = await db.children.toArray();
+            return getActiveValidChildren(allKids);
+        }
         if (!currentSyncKey) return [];
-        return db.children.where('syncKey').equals(currentSyncKey).toArray();
+        const classKids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
+        return getActiveValidChildren(classKids, null, { syncKey: currentSyncKey });
     }, [currentSyncKey, isMaster]);
 
     // ─── App settings for khedma/osra names (resolved per child from child.syncKey) ───
@@ -118,9 +123,9 @@ export default function QrCardGenerator() {
                             {/* Gender Filter */}
                             <div className="flex gap-1.5 flex-1 min-w-[200px]">
                                 {[
-                                    { id: 'all', label: 'الكل 🌟' },
-                                    { id: 'boys', label: 'ولاد 👦' },
-                                    { id: 'girls', label: 'بنات 👧' },
+                                    { id: 'all', label: 'الكل ' },
+                                    { id: 'boys', label: 'ولاد ' },
+                                    { id: 'girls', label: 'بنات ' },
                                 ].map(f => (
                                     <button
                                         key={f.id}
@@ -181,7 +186,7 @@ export default function QrCardGenerator() {
                         className="mt-4 w-full bg-gradient-to-r from-indigo-600 to-blue-600 text-white py-4 rounded-2xl font-black text-base flex items-center justify-center gap-3 shadow-xl shadow-indigo-500/20 hover:shadow-indigo-500/40 hover:scale-[1.01] active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                         <Printer size={22} />
-                        🖨️ طباعة الكارنيهات ({filteredChildren.length})
+                         طباعة الكارنيهات ({filteredChildren.length})
                     </button>
 
                     {/* Preview Cards */}
@@ -281,11 +286,11 @@ export default function QrCardGenerator() {
 }
 
 // ─────────────────────────────────────────────
-// 🪪 Individual ID Card Component
+// Individual ID Card Component
 // ─────────────────────────────────────────────
 function IdCard({ child, khedmaName, osraName, compact = false, forPrint = false }) {
     const qrValue = `KHD:${child.id}`;
-    const genderEmoji = child.gender === 'بنت' ? '👧' : '👦';
+    const genderInitial = child.gender === 'بنت' ? 'ب' : 'و';
     const canvasId = `qr-canvas-${child.id}`;
 
     const downloadQR = () => {
@@ -339,7 +344,7 @@ function IdCard({ child, khedmaName, osraName, compact = false, forPrint = false
                             fontSize: compact ? '16px' : '22px',
                             margin: '0 auto',
                         }}>
-                            {genderEmoji}
+                            <User size={compact ? 16 : 20} style={{ color: '#4f46e5' }} />
                         </div>
                     )}
                 </div>
@@ -394,7 +399,7 @@ function IdCard({ child, khedmaName, osraName, compact = false, forPrint = false
                     />
                 ) : (
                     <div className={`rounded-full bg-slate-100 border-2 border-slate-200 flex items-center justify-center ${compact ? 'w-10 h-10 text-xl' : 'w-14 h-14 text-2xl'}`}>
-                        {genderEmoji}
+                        <User size={22} className={child.gender === 'بنت' ? 'text-pink-400' : 'text-indigo-300'} />
                     </div>
                 )}
             </div>

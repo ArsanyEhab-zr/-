@@ -1,24 +1,24 @@
 /* eslint-disable no-unused-vars */
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, Camera, MapPin, Save, UserCircle, Users, Shield, CheckCircle, CalendarCheck, Loader2, ImagePlus, Sparkles, Calendar, Heart, FileText } from 'lucide-react';
+import { X, Camera, MapPin, Save, UserCircle, Users, Shield, CheckCircle, CalendarCheck, Loader2, ImagePlus, Sparkles, Calendar, Heart, FileText, Church, Crown, Award, ClipboardList, Lock, User } from 'lucide-react';
 import { doc, getDoc, updateDoc, setDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { db } from '../db/database';
 import { uploadImageToCloudinary } from '../utils/cloudinary';
 import { compressImageToBase64, handleImageError, getAvatarUrl } from '../utils/imageUtils';
 
-// 🎨 Role badge config — color-coded for visual hierarchy
+// Role badge config — color-coded with Lucide icons
 const ROLE_BADGES = {
-    'كاهن':         { bg: 'bg-purple-100', text: 'text-purple-700', border: 'border-purple-200', glow: 'shadow-purple-500/20', emoji: '⛪' },
-    'أدمن مساعد':   { bg: 'bg-amber-100',  text: 'text-amber-700',  border: 'border-amber-200',  glow: 'shadow-amber-500/20',  emoji: '👑' },
-    'أمين مرحلة':   { bg: 'bg-blue-100',   text: 'text-blue-700',   border: 'border-blue-200',   glow: 'shadow-blue-500/20',   emoji: '🏅' },
-    'أمين خدمة':    { bg: 'bg-sky-100',    text: 'text-sky-700',    border: 'border-sky-200',    glow: 'shadow-sky-500/20',    emoji: '📋' },
-    'أمين أسرة':    { bg: 'bg-teal-100',   text: 'text-teal-700',   border: 'border-teal-200',   glow: 'shadow-teal-500/20',   emoji: '📋' },
-    'خادم':         { bg: 'bg-emerald-100', text: 'text-emerald-700', border: 'border-emerald-200', glow: 'shadow-emerald-500/20', emoji: '✝️' },
-    'Super Admin':  { bg: 'bg-red-100',    text: 'text-red-700',    border: 'border-red-200',    glow: 'shadow-red-500/20',    emoji: '🔐' },
+    'كاهن':         { bg: 'bg-purple-100', text: 'text-purple-700', border: 'border-purple-200', glow: 'shadow-purple-500/20', Icon: Church },
+    'أدمن مساعد':   { bg: 'bg-amber-100',  text: 'text-amber-700',  border: 'border-amber-200',  glow: 'shadow-amber-500/20',  Icon: Crown },
+    'أمين مرحلة':   { bg: 'bg-blue-100',   text: 'text-blue-700',   border: 'border-blue-200',   glow: 'shadow-blue-500/20',   Icon: Award },
+    'أمين خدمة':    { bg: 'bg-sky-100',    text: 'text-sky-700',    border: 'border-sky-200',    glow: 'shadow-sky-500/20',    Icon: ClipboardList },
+    'أمين أسرة':    { bg: 'bg-teal-100',   text: 'text-teal-700',   border: 'border-teal-200',   glow: 'shadow-teal-500/20',   Icon: ClipboardList },
+    'خادم':         { bg: 'bg-emerald-100', text: 'text-emerald-700', border: 'border-emerald-200', glow: 'shadow-emerald-500/20', Icon: Shield },
+    'Super Admin':  { bg: 'bg-red-100',    text: 'text-red-700',    border: 'border-red-200',    glow: 'shadow-red-500/20',    Icon: Lock },
 };
 
-const DEFAULT_BADGE = { bg: 'bg-slate-100', text: 'text-slate-600', border: 'border-slate-200', glow: '', emoji: '👤' };
+const DEFAULT_BADGE = { bg: 'bg-slate-100', text: 'text-slate-600', border: 'border-slate-200', glow: '', Icon: User };
 
 /**
  * ServantProfile — Smart Profile Modal
@@ -143,11 +143,11 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
 
         // Validate file type & size
         if (!file.type.startsWith('image/')) {
-            alert('⚠️ يرجى اختيار صورة صالحة.');
+            alert(' يرجى اختيار صورة صالحة.');
             return;
         }
         if (file.size > 5 * 1024 * 1024) {
-            alert('⚠️ حجم الصورة كبير جداً. الحد الأقصى 5 ميجا.');
+            alert(' حجم الصورة كبير جداً. الحد الأقصى 5 ميجا.');
             return;
         }
 
@@ -277,7 +277,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                     updatedServantRecord = servantsList[idx];
 
                     await updateDoc(configRef, { servants: servantsList });
-                    console.log('[ServantProfile] ✅ Firestore mainConfig updated successfully');
+                    console.log('[ServantProfile] Firestore mainConfig updated successfully');
                 }
             }
 
@@ -289,7 +289,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 } catch (_) {}
             }
         } catch (err) {
-            console.error('[ServantProfile] ❌ Firestore update error:', err);
+            console.error('[ServantProfile] Firestore update error:', err);
         }
 
         // 2. Update localStorage (currentServant + appSettings)
@@ -312,7 +312,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 localStorage.setItem('appSettings', JSON.stringify(localSettings));
             }
         } catch (err) {
-            console.error('[ServantProfile] ❌ localStorage update error:', err);
+            console.error('[ServantProfile] localStorage update error:', err);
         }
 
         // 3. Update local Dexie DB for instant UI sync
@@ -326,7 +326,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 }
             }
         } catch (err) {
-            console.error('[ServantProfile] ❌ Dexie DB update error:', err);
+            console.error('[ServantProfile] Dexie DB update error:', err);
         }
 
         // 4. Update React state so the UI re-renders instantly
@@ -434,7 +434,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                     {/* Role Badge */}
                     <div className="flex justify-center mb-5">
                         <span className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-sm font-black border ${badge.bg} ${badge.text} ${badge.border} shadow-sm ${badge.glow}`}>
-                            <span>{badge.emoji}</span>
+                            {badge.Icon && <badge.Icon size={15} />}
                             {servant.role || 'خادم'}
                         </span>
                     </div>

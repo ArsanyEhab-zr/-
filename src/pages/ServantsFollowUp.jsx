@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ArrowRight, ClipboardList, Search, Save, CheckCircle2, Calendar } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { doc, getDoc, collection, getDocs, onSnapshot, query, where, setDoc } from 'firebase/firestore';
@@ -10,6 +10,8 @@ export default function ServantsFollowUp() {
     const navigate = useNavigate();
     const [search, setSearch] = useState("");
     const [isSaving, setIsSaving] = useState(false);
+    const dirtyIdsRef = useRef(new Set());
+    const [dirtyCount, setDirtyCount] = useState(0);
 
     const getOsraName = (key) => {
         if (!key || key === 'الكل') return key || "غير محدد";
@@ -66,7 +68,7 @@ export default function ServantsFollowUp() {
         };
     }, []);
     
-    // 🌟 1. Fetch Servants & Listen to Attendance in Real-Time
+    // 1. Fetch Servants & Listen to Attendance in Real-Time
     useEffect(() => {
         let unsubscribe = () => {};
 
@@ -104,7 +106,7 @@ export default function ServantsFollowUp() {
                 console.error("Error filtering active servants:", err);
             }
 
-            // 👑 Build canonical servant index to resolve any UID / Phone / Name variation
+            // Build canonical servant index to resolve any UID / Phone / Name variation
             const { canonicalList, resolveServant } = buildCanonicalServantIndex(baseServants);
 
             // Prepare a map with default values
@@ -127,6 +129,10 @@ export default function ServantsFollowUp() {
                 };
             });
 
+            // Reset dirty tracking when switching weekDate
+            dirtyIdsRef.current.clear();
+            setDirtyCount(0);
+
             // Listen to attendance data for the selected week
             const q = query(collection(firestore, "ServantAttendance"), where("weekDate", "==", weekDate));
             
@@ -144,7 +150,17 @@ export default function ServantsFollowUp() {
                         };
                     }
                 });
-                setServantsData(Object.values(currentData));
+                setServantsData(prev => {
+                    if (dirtyIdsRef.current.size === 0) {
+                        return Object.values(currentData);
+                    }
+                    const prevById = new Map(prev.map(s => [s.id, s]));
+                    return Object.values(currentData).map(row =>
+                        dirtyIdsRef.current.has(row.id) && prevById.has(row.id)
+                            ? prevById.get(row.id)
+                            : row
+                    );
+                });
             });
         };
 
@@ -152,64 +168,105 @@ export default function ServantsFollowUp() {
         return () => unsubscribe();
     }, [weekDate, refreshKey]);
 
-    const handleUpdate = async (id, field, value) => {
-        // Optimistic UI update
-        const updatedServants = servantsData.map(s => {
-            if (s.id === id) {
-                const updated = { ...s, [field]: value };
-                if (field === 'attendance' && value !== 'حضور') {
-                    updated.liturgy = false;
-                    updated.preparation = false;
-                    updated.meeting = false;
-                    updated.visitation = false;
+    const handleUpdate = (id, field, value) => {
+        // Local state update only — zero per-keystroke Firestore writes
+        setServantsData(prev => {
+            const updatedServants = prev.map(s => {
+                if (s.id === id) {
+                    const updated = { ...s, [field]: value };
+                    if (field === 'attendance' && value !== 'حضور') {
+                        updated.liturgy = false;
+                        updated.preparation = false;
+                        updated.meeting = false;
+                        updated.visitation = false;
+                    }
+                    return updated;
                 }
-                return updated;
-            }
-            return s;
-        });
-        setServantsData(updatedServants);
-
-        // Instant save to Firebase to keep sync loop 100% connected
-        const target = updatedServants.find(s => s.id === id);
-        if (target) {
-            const docId = `${weekDate}_${target.uid}`;
+                return s;
+            });
             try {
-                await setDoc(doc(firestore, "ServantAttendance", docId), target, { merge: true });
-            } catch (err) {
-                console.error("Error updating firebase:", err);
+                localStorage.setItem(`servantFollowUpDraft_${weekDate}`, JSON.stringify(updatedServants));
+            } catch {
+                // ignore storage quota warnings
             }
-        }
+            return updatedServants;
+        });
+        dirtyIdsRef.current.add(id);
+        setDirtyCount(dirtyIdsRef.current.size);
     };
 
-    const handleSave = () => {
+    const handleSave = async () => {
+        const dirtyIds = Array.from(dirtyIdsRef.current);
+        const rowsToSave = dirtyIds.length > 0
+            ? servantsData.filter(s => dirtyIds.includes(s.id))
+            : servantsData.filter(s => s.id && s.id !== '_placeholder');
+
+        if (rowsToSave.length === 0) {
+            alert("لا توجد بيانات لحفظها.");
+            return;
+        }
+
+        if (!navigator.onLine) {
+            try {
+                localStorage.setItem(`servantFollowUpDraft_${weekDate}`, JSON.stringify(servantsData));
+            } catch {
+                // ignore
+            }
+            alert("أنت غير متصل بالإنترنت حالياً. تم حفظ المسودة محلياً، أعد الضغط على «حفظ التقييم» فور عودة الاتصال.");
+            return;
+        }
+
         setIsSaving(true);
-        setTimeout(() => {
+        try {
+            const nowIso = new Date().toISOString();
+            await Promise.all(rowsToSave.map(target => {
+                const docId = `${weekDate}_${target.uid}`;
+                return setDoc(
+                    doc(firestore, "ServantAttendance", docId),
+                    { ...target, weekDate, updatedAt: nowIso },
+                    { merge: true }
+                );
+            }));
+            dirtyIdsRef.current.clear();
+            setDirtyCount(0);
+            try {
+                localStorage.removeItem(`servantFollowUpDraft_${weekDate}`);
+            } catch {
+                // ignore
+            }
+            alert(`تم حفظ تقييمات ${rowsToSave.length} خادم للسحابة بنجاح!`);
+        } catch (err) {
+            console.error("Error saving servant follow-up evaluations:", err);
+            alert("فشل حفظ بعض التقييمات للسحابة: " + (err?.message || "يرجى المحاولة مرة أخرى"));
+        } finally {
             setIsSaving(false);
-            alert("تم حفظ التقييمات بنجاح للسحابة!");
-        }, 1000);
+        }
     };
 
     const filteredServants = servantsData.filter(s => s.id !== '_placeholder' && (s?.name || '').toLowerCase().includes((search || '').toLowerCase()));
 
     return (
         <div className="min-h-screen bg-slate-900 font-sans pb-20 text-slate-200" dir="rtl">
-            <header className="bg-slate-950 p-4 sticky top-0 z-50 shadow-lg rounded-b-[2.5rem] border-b border-slate-800">
-                <div className="max-w-7xl mx-auto flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                        <button onClick={() => navigate(-1)} className="w-10 h-10 bg-slate-800 text-slate-300 rounded-full flex items-center justify-center hover:bg-slate-700 transition-all shrink-0">
+            <header
+                className="p-4 sticky top-0 z-50 shadow-lg rounded-b-[2rem] border-b border-amber-400/30"
+                style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 72%, #8C621E 100%)' }}
+            >
+                <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
+                        <button onClick={() => navigate(-1)} className="w-10 h-10 bg-white/15 border border-white/20 text-white rounded-full flex items-center justify-center hover:bg-white/25 transition-all shrink-0 cursor-pointer">
                             <ArrowRight size={20} />
                         </button>
-                        <div>
-                            <h1 className="text-lg font-black text-emerald-400 flex items-center gap-2">
-                                <ClipboardList size={20} /> متابعة وتقييم الخدام
+                        <div className="min-w-0">
+                            <h1 className="text-base sm:text-lg font-black text-amber-100 flex items-center gap-2 truncate">
+                                <ClipboardList size={19} className="text-amber-300 shrink-0" /> متابعة وتقييم الخدام
                             </h1>
-                            <p className="text-xs font-bold text-slate-400">
-                                لوحة الإدارة المركزية (Super Admin)
+                            <p className="text-xs font-bold text-indigo-100/90 truncate">
+                                لوحة الإدارة المركزية
                             </p>
                         </div>
                     </div>
-                    <button onClick={handleSave} disabled={isSaving} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-sm font-black transition-colors flex items-center gap-2 shadow-md">
-                        {isSaving ? "جاري الحفظ..." : <><Save size={16} /> حفظ التقييم</>}
+                    <button onClick={handleSave} disabled={isSaving} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs sm:text-sm font-black transition-colors flex items-center gap-2 shadow-md shrink-0 cursor-pointer">
+                        {isSaving ? "جاري الحفظ..." : <><Save size={16} /> حفظ التقييم{dirtyCount > 0 ? ` (${dirtyCount})` : ''}</>}
                     </button>
                 </div>
             </header>
@@ -239,7 +296,7 @@ export default function ServantsFollowUp() {
                     </div>
 
                     <div className="mb-6 bg-amber-500/10 border-l-4 border-r-4 border-amber-500 text-amber-300 p-4 rounded-xl shadow-md font-black text-sm flex items-center justify-center text-center">
-                        ⚠️ يتم الآن تسجيل الحضور لتاريخ: {getArabicDateText(weekDate)}
+                         يتم الآن تسجيل الحضور لتاريخ: {getArabicDateText(weekDate)}
                     </div>
 
                     <div className="overflow-x-auto rounded-2xl border border-slate-700 bg-slate-900/50 hidden md:block">

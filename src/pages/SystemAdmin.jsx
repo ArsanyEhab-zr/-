@@ -10,7 +10,7 @@ import {
     MessageCircle, CheckCircle, XCircle, Clock, WifiOff
 } from 'lucide-react';
 
-// 🌟 استدعاءات الفايربيز
+// استدعاءات الفايربيز
 import { collection, getDocs, doc, deleteDoc, setDoc, getDoc, addDoc } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 
@@ -138,7 +138,7 @@ export default function SystemAdmin() {
         }
     }, [isAdminAuth]);
 
-    // 🌟🌟 Auto-Pull: سحب الهيكل المركزي تلقائياً عند فتح الصفحة 🌟🌟
+    // Auto-Pull: سحب الهيكل المركزي تلقائياً عند فتح الصفحة
     useEffect(() => {
         const autoFetchStructure = async () => {
             if (!navigator.onLine) return;
@@ -153,7 +153,7 @@ export default function SystemAdmin() {
                 setAppSettings(mergedSettings);
                 setForm(mergedSettings);
                 localStorage.setItem('appSettings', JSON.stringify(mergedSettings));
-                console.log('🔄 [SystemAdmin] Auto-pulled structure from cloud.');
+                console.log(' [SystemAdmin] Auto-pulled structure from cloud.');
             } catch (e) {
                 console.warn('[SystemAdmin] Auto-pull failed (offline?):', e.message);
             }
@@ -169,7 +169,7 @@ export default function SystemAdmin() {
 
         if (!navigator.onLine) {
             localStorage.setItem('pendingStructureSync', 'true');
-            alert("📶 تم الحفظ على الموبايل فقط (أوفلاين). سيتم الرفع للسحابة تلقائياً فور عودة الإنترنت! ✅");
+            alert(" تم الحفظ على الموبايل فقط (أوفلاين). سيتم الرفع للسحابة تلقائياً فور عودة الإنترنت! ");
             navigate(-1);
             return;
         }
@@ -181,14 +181,14 @@ export default function SystemAdmin() {
             await setDoc(doc(firestore, "System", "mainConfig"), {
                 services: cleanServices,
                 servants: cleanServants
-            });
+            }, { merge: true });
             localStorage.removeItem('pendingStructureSync');
-            alert("بوووووم! 💥 تم حفظ الهيكل ورفعه للسحابة بنجاح. أي أدمن تاني يقدر يسحبه دلوقتي!");
+            alert("بوووووم! تم حفظ الهيكل ورفعه للسحابة بنجاح. أي أدمن تاني يقدر يسحبه دلوقتي!");
             navigate(-1);
         } catch (e) {
             console.error("Firebase Save Error:", e);
             localStorage.setItem('pendingStructureSync', 'true');
-            alert("⚠️ فشل الرفع للسحابة: " + (e.message || "تأكد من إعدادات فايربيز"));
+            alert(" فشل الرفع للسحابة: " + (e.message || "تأكد من إعدادات فايربيز"));
         } finally {
             setIsSavingToCloud(false);
         }
@@ -215,7 +215,7 @@ export default function SystemAdmin() {
     };
 
     const handleDeleteService = (sId) => {
-        if (window.confirm("⚠️ متأكد إنك عايز تمسح الخدمة دي؟ كل أسرها والخدام بتوعها هيتطردوا من النظام!")) {
+        if (window.confirm(" متأكد إنك عايز تمسح الخدمة دي؟ كل أسرها والخدام بتوعها هيتطردوا من النظام!")) {
             const serviceToDelete = form.services.find(s => s.id === sId);
             const osrasNamesInService = serviceToDelete ? serviceToDelete.osras.map(o => o.name) : [];
             const updatedServices = form.services.filter(s => s.id !== sId);
@@ -245,7 +245,7 @@ export default function SystemAdmin() {
     };
 
     const handleDeleteOsra = (serviceId, osraId) => {
-        if (window.confirm("⚠️ متأكد إنك عايز تمسح الأسرة دي؟ كل الخدام اللي فيها هيتطردوا فوراً!")) {
+        if (window.confirm(" متأكد إنك عايز تمسح الأسرة دي؟ كل الخدام اللي فيها هيتطردوا فوراً!")) {
             let osraNameToDelete = "";
             const updatedServices = form.services.map(s => {
                 if (s.id === serviceId) {
@@ -271,10 +271,10 @@ export default function SystemAdmin() {
                 const base64Url = await compressImageToBase64(file);
                 if (type === 'service') handleUpdateService(sId, 'logo', base64Url);
                 if (type === 'osra') handleUpdateOsra(sId, oId, 'logo', base64Url);
-                alert("✅ تم حفظ الصورة محلياً بنجاح (وضع أوفلاين)!");
+                alert(" تم حفظ الصورة محلياً بنجاح (وضع أوفلاين)!");
                 return;
             } catch (err) {
-                return alert("❌ فشل معالجة الصورة أوفلاين");
+                return alert(" فشل معالجة الصورة أوفلاين");
             }
         }
 
@@ -291,7 +291,7 @@ export default function SystemAdmin() {
             if (type === 'osra') handleUpdateOsra(sId, oId, 'logo', url);
         } catch (err) {
             console.error(err);
-            alert("❌ مشكلة في رفع الصورة: " + err.message);
+            alert(" مشكلة في رفع الصورة: " + err.message);
         } finally {
             setIsUploadingImage(false);
         }
@@ -319,9 +319,9 @@ export default function SystemAdmin() {
                     return s;
                 });
                 setForm({ ...form, services: updatedServices });
-                alert("✅ تم رفع المذكرة بنجاح للأسرة دي!");
+                alert(" تم رفع المذكرة بنجاح للأسرة دي!");
             } else throw new Error("فشل الرفع");
-        } catch (err) { alert("❌ مشكلة في الرفع: " + err.message); }
+        } catch (err) { alert(" مشكلة في الرفع: " + err.message); }
         finally { setIsUploadingPdf(false); }
     };
 
@@ -347,7 +347,7 @@ export default function SystemAdmin() {
     };
 
     const handleRemoveServant = (id) => {
-        if (window.confirm("⚠️ متأكد إنك عايز تحظر الخادم ده وتمسحه من النظام؟ بمجرد الحفظ هيتم طرده!")) {
+        if (window.confirm(" متأكد إنك عايز تحظر الخادم ده وتمسحه من النظام؟ بمجرد الحفظ هيتم طرده!")) {
             const updatedServants = form.servants.filter(s => s.id !== id);
             setForm({ ...form, servants: updatedServants });
         }
@@ -386,7 +386,7 @@ export default function SystemAdmin() {
             });
 
             if (!targetSyncKey) {
-                alert("⚠️ مشكلة: لم يتم العثور على مفتاح الكلاود لهذه الأسرة! تأكد إن الأسرة متسجلة فوق.");
+                alert(" مشكلة: لم يتم العثور على مفتاح الكلاود لهذه الأسرة! تأكد إن الأسرة متسجلة فوق.");
                 return;
             }
 
@@ -402,11 +402,11 @@ export default function SystemAdmin() {
                 createdAt: new Date().toISOString()
             };
             
-            // 🌟 1. إضافة الخادم لمجموعة servants في الفايربيز وإعطائه uid حقيقي
+            // 1. إضافة الخادم لمجموعة servants في الفايربيز وإعطائه uid حقيقي
             const docRef = await addDoc(collection(firestore, "servants"), newServantObj);
             newServantObj.uid = docRef.id;
 
-            // 🌟 2. إضافة الخادم للمجموعة القديمة (للتوافق مع الكود القديم)
+            // 2. إضافة الخادم للمجموعة القديمة (للتوافق مع الكود القديم)
             const cleanServantObj = JSON.parse(JSON.stringify(newServantObj));
             const updatedServants = [...(form.servants || []), cleanServantObj];
             setForm({ ...form, servants: updatedServants });
@@ -414,7 +414,7 @@ export default function SystemAdmin() {
             await deleteDoc(doc(firestore, "JoinRequests", request.id));
             setJoinRequests(joinRequests.filter(r => r.id !== request.id));
 
-            alert(`✅ تم قبول ${request.name} وإضافته بنجاح للأسرة وتم ربطه بفايربيز! (ماتنساش تدوس حفظ واعتماد)`);
+            alert(` تم قبول ${request.name} وإضافته بنجاح للأسرة وتم ربطه بفايربيز! (ماتنساش تدوس حفظ واعتماد)`);
         } catch (error) {
             console.error("خطأ في القبول:", error);
             alert("حدث خطأ أثناء القبول.");
@@ -452,7 +452,7 @@ export default function SystemAdmin() {
                         if (adminPasswordInput === appSettings.adminPass) {
                             setIsAdminAuth(true);
                             setTemporarySuperAdmin(true);
-                        } else alert("كلمة المرور خاطئة ❌");
+                        } else alert("كلمة المرور خاطئة ");
                     }} className="space-y-4">
                         <div className="relative">
                             <Key className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
@@ -469,17 +469,20 @@ export default function SystemAdmin() {
     const allOsrasNames = form.services?.flatMap(s => s.osras.map(o => o.name)) || [];
 
     return (
-        <div className="min-h-screen bg-slate-100 font-sans pb-20" dir="rtl">
-            <header className="bg-slate-900 text-white p-4 sticky top-0 z-50 shadow-lg rounded-b-[2.5rem]">
+        <div className="min-h-screen coptic-cream-surface font-sans pb-20" dir="rtl">
+            <header
+                className="text-white p-4 sticky top-0 z-50 shadow-lg rounded-b-[2rem] border-b border-amber-400/35"
+                style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 72%, #8C621E 100%)' }}
+            >
                 <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3">
-                        <button onClick={() => navigate(-1)} aria-label="الرجوع للخلف" className="w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center hover:bg-slate-700 transition-all shrink-0">
+                        <button onClick={() => navigate(-1)} aria-label="الرجوع للخلف" className="w-10 h-10 bg-white/15 border border-white/20 rounded-full flex items-center justify-center hover:bg-white/25 transition-all shrink-0 cursor-pointer">
                             <ArrowRight size={20} />
                         </button>
                         <div>
-                            <h1 className="text-lg font-black text-red-400 flex items-center gap-2"><ShieldAlert size={20} /> معمل الإدارة المركزية</h1>
-                            <p className="text-xs font-bold text-slate-400 flex items-center gap-1">
-                                {isOnline ? <span className="text-green-400 flex items-center gap-1">أونلاين</span> : <><WifiOff size={12} className="text-red-400" /> أوفلاين</>}
+                            <h1 className="text-lg font-black text-amber-100 flex items-center gap-2"><ShieldAlert size={20} className="text-amber-300" /> إدارة الهيكل والخدام</h1>
+                            <p className="text-xs font-bold text-indigo-100/90 flex items-center gap-1">
+                                {isOnline ? <span className="text-emerald-300 flex items-center gap-1">متصل بالسحابة</span> : <><WifiOff size={12} className="text-rose-300" /> أوفلاين</>}
                             </p>
                         </div>
                     </div>
@@ -488,7 +491,7 @@ export default function SystemAdmin() {
 
             <main className="p-4 max-w-6xl mx-auto mt-4 space-y-6 animate-in slide-in-from-bottom-8">
 
-                {/* 🌟 قسم طلبات الانضمام */}
+                {/* قسم طلبات الانضمام */}
                 {isOnline && (
                     <div className="bg-amber-50 p-6 rounded-[2.5rem] border border-amber-200 shadow-sm">
                         <div className="flex items-center gap-2 mb-4">
@@ -672,7 +675,7 @@ export default function SystemAdmin() {
 
                     <button type="submit" disabled={isSavingToCloud} className="w-full bg-slate-900 text-white py-4 rounded-xl font-black hover:bg-black transition-all shadow-lg flex justify-center items-center gap-2 text-lg">
                         {isSavingToCloud ? <Loader2 className="animate-spin" size={24} /> : <Save size={24} />}
-                        {isSavingToCloud ? "جاري الرفع للسحابة..." : (isOnline ? "حفظ واعتماد الهيكل (أونلاين) ☁️" : "حفظ التعديلات (أوفلاين) 📶❌")}
+                        {isSavingToCloud ? "جاري الرفع للسحابة..." : (isOnline ? "حفظ واعتماد الهيكل (أونلاين) " : "حفظ التعديلات (أوفلاين) ")}
                     </button>
                 </form>
 
@@ -837,7 +840,7 @@ export default function SystemAdmin() {
                                         />
                                     </div>
                                 </div>
-                                {activePdf && !isUploadingPdf && <p className="text-green-600 text-xs font-bold bg-green-50 p-2 rounded-lg break-all">✅ المذكرة جاهزة باللينك: <br /><span className="text-[9px] text-slate-500">{activePdf}</span></p>}
+                                {activePdf && !isUploadingPdf && <p className="text-green-600 text-xs font-bold bg-green-50 p-2 rounded-lg break-all"> المذكرة جاهزة باللينك: <br /><span className="text-[9px] text-slate-500">{activePdf}</span></p>}
                             </div>
 
 

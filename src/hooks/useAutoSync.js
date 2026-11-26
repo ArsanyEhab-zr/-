@@ -1,7 +1,8 @@
 import { useRef, useCallback } from 'react';
+import { syncDataWithCloud } from '../db/sync';
 
 /**
- * 🚀 useAutoSync — Smart write trigger hook.
+ * useAutoSync — Smart write trigger hook.
  * After any local Dexie write, call triggerAutoSync() to schedule a debounced background push.
  * Also provides triggerAutoSyncImmediate() to push immediately without debounce.
  * Only fires if the device is online. Silent — no alerts, no UI interruption.
@@ -15,11 +16,10 @@ export default function useAutoSync(debounceMs = 2500) {
         if (isSyncingRef.current) return;
         isSyncingRef.current = true;
         try {
-            const { syncDataWithCloud } = await import('../db/sync.js');
             const result = await syncDataWithCloud();
-            console.log('⚡ [SmartSync] Background push completed:', result.success ? '✅' : '❌');
+            console.log('[SmartSync] Background push completed:', result.success ? 'OK' : 'WARN');
         } catch (err) {
-            console.warn('⚡ [SmartSync] Background push failed silently:', err?.message);
+            console.warn(' [SmartSync] Background push failed silently:', err?.message);
         } finally {
             isSyncingRef.current = false;
         }

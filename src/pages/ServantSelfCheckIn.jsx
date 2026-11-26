@@ -3,7 +3,7 @@ import { ArrowRight, UserCheck, CheckCircle2, Check, Church, BookOpen, MapPin, S
 import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { useNavigate } from 'react-router-dom';
-import { handleImageError } from '../utils/imageUtils';
+import { handleImageError, getServantRawPhoto } from '../utils/imageUtils';
 
 export default function ServantSelfCheckIn() {
     const navigate = useNavigate();
@@ -48,11 +48,10 @@ export default function ServantSelfCheckIn() {
     });
 
     useEffect(() => {
-        // 🌟 1. Real-Time Sync with Firebase!
         const docRef = doc(firestore, "ServantAttendance", docId);
         const unsubscribe = onSnapshot(docRef, (snap) => {
             if (snap.exists()) {
-                setRecord({ ...record, ...snap.data() });
+                setRecord(prev => ({ ...prev, ...snap.data() }));
             }
         });
         return () => unsubscribe();
@@ -80,7 +79,7 @@ export default function ServantSelfCheckIn() {
 
         setIsSaving(true);
         try {
-            // 🌟 2. Write to unified Firebase path
+            // 2. Write to unified Firebase path
             const docRef = doc(firestore, "ServantAttendance", docId);
             
             // Clean undefined values before sending to Firestore
@@ -161,8 +160,8 @@ export default function ServantSelfCheckIn() {
                         <h2 className="text-sm font-bold text-indigo-300 mb-1">أهلاً بك يا،</h2>
                         <h1 className="text-2xl font-black text-white">{record.name}</h1>
                     </div>
-                    {currentServant.profileImage ? (
-                        <img src={currentServant.profileImage} alt={record.name} onError={handleImageError} className="w-16 h-16 rounded-full object-cover border-2 border-indigo-400 shadow-md relative z-10" />
+                    {getServantRawPhoto(currentServant) ? (
+                        <img src={getServantRawPhoto(currentServant)} alt={record.name} onError={handleImageError} className="w-16 h-16 rounded-full object-cover border-2 border-indigo-400 shadow-md relative z-10" />
                     ) : (
                         <div className="w-16 h-16 rounded-full bg-indigo-800 flex items-center justify-center text-indigo-300 relative z-10 border-2 border-indigo-500/30">
                             <span className="text-xl font-bold">{record.name.substring(0, 2)}</span>

@@ -129,32 +129,28 @@ export function deterministicCodeFromSeed(seed, length = 4) {
 }
 
 /**
- * Ensures an ID is clean. If valid, returns the trimmed ID;
- * if a non-empty legacy ID is provided, maps it deterministically to a clean structured ID
- * so different devices/sync cycles never generate conflicting random IDs for the same child.
- * 
- * @param {any} id 
- * @param {string} gender 
- * @param {number|string} [year] 
- * @param {Set<string>} [existingIds] 
+ * PRINT-SHOP FREEZE GUARANTEE:
+ * NEVER mutates, rewrites, or regenerates ANY non-empty existing child ID!
+ * Only generates a new structured ID when creating a brand-new student with no ID.
+ *
+ * @param {any} id
+ * @param {string} gender
+ * @param {number|string} [year]
+ * @param {Set<string>} [existingIds]
  * @returns {string}
  */
 export function ensureCleanChildId(id, gender, year, existingIds = null) {
-    if (isCleanChildId(id)) {
-        const clean = String(id).trim();
-        if (existingIds) existingIds.add(clean);
-        return clean;
-    }
     const rawStr = id !== null && id !== undefined ? String(id).trim() : '';
-    if (rawStr && rawStr !== 'undefined' && rawStr !== 'null' && rawStr !== 'لم يتم إنشاء كود' && rawStr !== 'غير متوفر') {
-        const g = normalizeGenderToken(gender);
-        const y = year || new Date().getFullYear();
-        const detCode = deterministicCodeFromSeed(rawStr, 4);
-        const detCandidate = `${y}-${g}-${detCode}`;
-        if (!existingIds || !existingIds.has(detCandidate)) {
-            if (existingIds) existingIds.add(detCandidate);
-            return detCandidate;
-        }
+    if (
+        rawStr &&
+        rawStr !== 'undefined' &&
+        rawStr !== 'null' &&
+        rawStr !== 'لم يتم إنشاء كود' &&
+        rawStr !== 'غير متوفر' &&
+        rawStr !== '_placeholder'
+    ) {
+        if (existingIds) existingIds.add(rawStr);
+        return rawStr;
     }
     return generateChildId(gender, year, existingIds);
 }

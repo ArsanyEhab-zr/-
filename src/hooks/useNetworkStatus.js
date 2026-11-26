@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { syncDataWithCloud } from '../db/sync';
 
 /**
- * 🌐 useNetworkStatus — Global hook for online/offline detection + auto-sync on reconnect & visibility.
+ * useNetworkStatus — Global hook for online/offline detection + auto-sync on reconnect & visibility.
  * Mount once at App level. Automatically triggers silent background sync:
  * 1. Immediately when the browser fires the 'online' event.
  * 2. On app mount when internet connectivity is active.
@@ -17,12 +18,10 @@ export default function useNetworkStatus() {
         if (isSyncingRef.current) return; // Prevent concurrent syncs
         isSyncingRef.current = true;
         try {
-            // Dynamic import to avoid circular dependencies and reduce initial bundle
-            const { syncDataWithCloud } = await import('../db/sync.js');
             const result = await syncDataWithCloud();
-            console.log('🔄 [AutoSync] Background sync completed:', result.success ? '✅' : '❌', result.message?.slice(0, 80));
+            console.log('[AutoSync] Background sync completed:', result.success ? 'OK' : 'ERR', result.message?.slice(0, 80));
         } catch (err) {
-            console.warn('🔄 [AutoSync] Background sync failed silently:', err.message);
+            console.warn(' [AutoSync] Background sync failed silently:', err.message);
         } finally {
             isSyncingRef.current = false;
         }
@@ -31,18 +30,18 @@ export default function useNetworkStatus() {
     useEffect(() => {
         const handleOnline = () => {
             setIsOnline(true);
-            console.log('🟢 [Network] Back online — triggering background sync...');
+            console.log(' [Network] Back online — triggering background sync...');
             runBackgroundSync();
         };
 
         const handleOffline = () => {
             setIsOnline(false);
-            console.log('🟠 [Network] Gone offline — working locally.');
+            console.log(' [Network] Gone offline — working locally.');
         };
 
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'visible' && navigator.onLine) {
-                console.log('👁️ [Network] App tab became visible — triggering background sync...');
+                console.log(' [Network] App tab became visible — triggering background sync...');
                 runBackgroundSync();
             }
         };

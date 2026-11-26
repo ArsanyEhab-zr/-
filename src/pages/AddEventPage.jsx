@@ -2,16 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Check, Plus, Trash2, ArrowRight, MapPin, Globe } from 'lucide-react';
 import { db } from '../db/database';
-import useAutoSync from '../hooks/useAutoSync';
+import { syncDataWithCloud } from '../db/sync';
 
 export default function AddEventPage() {
-    const { triggerAutoSync } = useAutoSync();
     const navigate = useNavigate();
     const [title, setTitle] = useState('');
     const [date, setDate] = useState('');
     const [tasks, setTasks] = useState([]);
     const [manualTask, setManualTask] = useState('');
-    const [price, setPrice] = useState(''); // 🌟 السعر
+    const [price, setPrice] = useState(''); // السعر
 
     const currentSyncKey = localStorage.getItem('currentSyncKey');
     const servantData = JSON.parse(localStorage.getItem('currentServant') || '{}');
@@ -39,14 +38,18 @@ export default function AddEventPage() {
         if (!title || !date) return alert("من فضلك اكتب اسم الحدث والتاريخ أولاً");
 
         const now = new Date().toISOString();
+        const isPrivilegedKey = !currentSyncKey || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(String(currentSyncKey).trim());
+        const effectiveIsGlobal = isPrivilegedKey ? true : (isLeader ? isGlobal : false);
+        const effectiveSyncKey = effectiveIsGlobal ? 'global' : String(currentSyncKey).trim();
+
         const newEvent = {
             id: `ev_${Date.now()}`,
-            syncKey: (isLeader && isGlobal) ? 'global' : currentSyncKey,
-            isGlobal: isLeader ? isGlobal : false,
+            syncKey: effectiveSyncKey,
+            isGlobal: effectiveIsGlobal,
             createdAt: Date.now(),
             title,
             date,
-            price: price || 'مجانًا', // 🌟 حفظ السعر
+            price: price || 'مجانًا', // حفظ السعر
             createdBy: servantData.name || 'خادم',
             tasks: tasks,
             isDirty: true,
@@ -55,7 +58,12 @@ export default function AddEventPage() {
         };
 
         await db.events.add(newEvent);
-        triggerAutoSync();
+        if (navigator.onLine) {
+            await Promise.race([
+                syncDataWithCloud().catch(err => console.warn('[AddEventPage] Cloud sync error:', err?.message)),
+                new Promise(resolve => setTimeout(resolve, 1500))
+            ]);
+        }
         navigate('/calendar');
     };
 
@@ -90,7 +98,7 @@ export default function AddEventPage() {
                             value={date} onChange={e => setDate(e.target.value)}
                         />
                     </div>
-                    {/* 🌟 مربع السعر الجديد */}
+                    {/* مربع السعر الجديد */}
                     <div>
                         <label className="text-xs font-bold text-slate-500 ml-1">تكلفة الفرد (السعر)</label>
                         <input
@@ -101,7 +109,7 @@ export default function AddEventPage() {
                         />
                     </div>
                     
-                    {/* 🌟 حدث عام (للقادة فقط) */}
+                    {/* حدث عام (للقادة فقط) */}
                     {isLeader && (
                         <div className="flex items-center gap-3 bg-indigo-50 p-4 rounded-2xl border border-indigo-100 mt-2">
                             <input 

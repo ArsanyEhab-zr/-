@@ -8,6 +8,7 @@ import { firestore } from '../db/firebase';
 import { encryptData } from '../encryption';
 import useAutoSync from '../hooks/useAutoSync';
 import { doc, setDoc, deleteDoc } from 'firebase/firestore';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 
 export default function ExamsManager() {
     const { triggerAutoSync } = useAutoSync();
@@ -17,19 +18,42 @@ export default function ExamsManager() {
     const [selectedExamId, setSelectedExamId] = useState(null);
     const [searchQuery, setSearchQuery] = useState("");
 
-    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
-    const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
+    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
+    const isPrivilegedKey = (k) => !k || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(String(k).trim());
+    const isMaster = isPrivilegedKey(currentSyncKey);
 
-    // 🌟 Offline-first: Fetch children from Dexie
-    const children = useLiveQuery(() => {
+    const getLocalDateString = () => {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
+    const resolveTargetSyncKey = (preferredKey, childId) => {
+        if (!isPrivilegedKey(preferredKey) && preferredKey !== 'global') return String(preferredKey).trim();
+        if (childId && Array.isArray(children)) {
+            const matchedChild = children.find(c => String(c.id) === String(childId));
+            if (matchedChild && !isPrivilegedKey(matchedChild.syncKey)) {
+                return String(matchedChild.syncKey).trim();
+            }
+        }
+        if (!isPrivilegedKey(currentSyncKey)) return currentSyncKey;
+        const firstValidChildKey = Array.isArray(children)
+            ? children.find(c => !isPrivilegedKey(c.syncKey))?.syncKey
+            : null;
+        return firstValidChildKey ? String(firstValidChildKey).trim() : '';
+    };
+
+    // Offline-first: Fetch canonical active children from Dexie
+    const children = useLiveQuery(async () => {
         if (isMaster) {
-            return db.children.filter(c => !c.isDeleted).toArray();
+            const allKids = await db.children.toArray();
+            return getActiveValidChildren(allKids);
         }
         if (!currentSyncKey) return [];
-        return db.children.where('syncKey').equals(currentSyncKey).filter(c => !c.isDeleted).toArray();
+        const classKids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
+        return getActiveValidChildren(classKids, null, { syncKey: currentSyncKey });
     }, [currentSyncKey, isMaster]);
 
-    // 📝 Offline-first: Fetch exams from Dexie (not Firebase)
+    // Offline-first: Fetch exams from Dexie (not Firebase)
     const exams = useLiveQuery(() => {
         if (!currentSyncKey) return [];
         if (isMaster) {
@@ -44,13 +68,13 @@ export default function ExamsManager() {
         return [...exams].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     }, [exams]);
 
-    // 🌟 Derive selectedExam reactively from the ID
+    // Derive selectedExam reactively from the ID
     const selectedExam = useMemo(() => {
         if (!selectedExamId || !exams) return null;
         return exams.find(e => e.id === selectedExamId || e.firebaseId === selectedExamId) || null;
     }, [selectedExamId, exams]);
 
-    // 🎓 Offline-first: Fetch grades for the selected exam from Dexie
+    // Offline-first: Fetch grades for the selected exam from Dexie
     const examGradesArray = useLiveQuery(() => {
         if (!selectedExam) return [];
         const examId = selectedExam.firebaseId || selectedExam.id?.toString();
@@ -77,7 +101,7 @@ export default function ExamsManager() {
         return children.filter(c => c.name?.toLowerCase().includes(searchQuery.toLowerCase()));
     }, [children, searchQuery]);
 
-    // 📝 Create exam — Dexie first, then background Firebase write (dual-write)
+    // Create exam — Dexie first, then background Firebase write (dual-write)
     const handleSaveExam = async (e) => {
         e.preventDefault();
         if (!examName.trim()) {
@@ -86,7 +110,12 @@ export default function ExamsManager() {
         }
         try {
             const now = new Date().toISOString();
-            const date = now.split('T')[0];
+            const date = getLocalDateString();
+            const targetSyncKey = resolveTargetSyncKey(currentSyncKey);
+            if (!targetSyncKey) {
+                alert("يرجى الدخول من فصل محدد أو التأكد من وجود فصول مخدومين قبل إنشاء الامتحان.");
+                return;
+            }
             
             // Generate a Firebase-style ID for consistency
             const firebaseId = `exam_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -96,7 +125,7 @@ export default function ExamsManager() {
                 examName: examName.trim(),
                 maxGrade: parseInt(maxGrade, 10),
                 date,
-                syncKey: currentSyncKey,
+                syncKey: targetSyncKey,
                 isDirty: true,
                 updatedAt: now,
                 isDeleted: false
@@ -109,20 +138,20 @@ export default function ExamsManager() {
             triggerAutoSync();
 
             // 3. Best-effort direct Firebase write (non-blocking)
-            if (navigator.onLine) {
-                const docRef = doc(firestore, 'Osras', currentSyncKey, 'exams', firebaseId);
+            if (navigator.onLine && !isPrivilegedKey(targetSyncKey)) {
+                const docRef = doc(firestore, 'Osras', targetSyncKey, 'exams', firebaseId);
                 setDoc(docRef, {
                     id: firebaseId,
                     examName: examData.examName,
                     maxGrade: examData.maxGrade,
                     date,
-                    syncKey: currentSyncKey,
+                    syncKey: targetSyncKey,
                     updatedAt: now
-                }).then(() => {
+                }, { merge: true }).then(() => {
                     // Mark clean after successful Firebase write
                     db.exams.update(localId, { isDirty: false, updatedAt: new Date().toISOString() });
                 }).catch(err => {
-                    console.warn('📝 [ExamSync] Direct Firebase write failed, sync pipeline will retry:', err.message);
+                    console.warn(' [ExamSync] Direct Firebase write failed, sync pipeline will retry:', err.message);
                 });
             }
 
@@ -136,7 +165,7 @@ export default function ExamsManager() {
         }
     };
 
-    // 🗑️ Delete exam — Soft-delete in Dexie, then background Firebase delete
+    // Delete exam — Soft-delete in Dexie, then background Firebase delete
     const handleDeleteExam = async (exam) => {
         if (!confirm("هل أنت متأكد من حذف هذا الامتحان نهائياً؟")) return;
         try {
@@ -153,10 +182,11 @@ export default function ExamsManager() {
             triggerAutoSync();
 
             // 3. Best-effort Firebase delete (non-blocking)
-            if (navigator.onLine && exam.firebaseId) {
-                const examDocRef = doc(firestore, 'Osras', currentSyncKey, 'exams', exam.firebaseId);
+            const deleteSyncKey = resolveTargetSyncKey(exam.syncKey);
+            if (navigator.onLine && exam.firebaseId && !isPrivilegedKey(deleteSyncKey)) {
+                const examDocRef = doc(firestore, 'Osras', deleteSyncKey, 'exams', exam.firebaseId);
                 deleteDoc(examDocRef).catch(err => {
-                    console.warn('📝 [ExamSync] Direct Firebase delete failed, sync pipeline will retry:', err.message);
+                    console.warn(' [ExamSync] Direct Firebase delete failed, sync pipeline will retry:', err.message);
                 });
             }
 
@@ -170,7 +200,7 @@ export default function ExamsManager() {
         }
     };
 
-    // 🎓 Save/update child grade — Dexie first, then background Firebase write (dual-write)
+    // Save/update child grade — Dexie first, then background Firebase write (dual-write)
     const handleGradeChange = async (childId, value) => {
         if (!selectedExam) return;
         const numValue = parseInt(value, 10);
@@ -194,13 +224,11 @@ export default function ExamsManager() {
                     await db.grades.update(match.id, { isDeleted: true, isDirty: true, updatedAt: now });
                 }
             } else {
-                const targetSyncKey = (selectedExam.syncKey && selectedExam.syncKey !== 'MASTER_ACCESS' && selectedExam.syncKey !== 'ADMIN_MODE')
-                    ? selectedExam.syncKey
-                    : currentSyncKey;
+                const targetSyncKey = resolveTargetSyncKey(selectedExam.syncKey, childIdStr);
 
                 if (match) {
                     // Update existing grade
-                    await db.grades.update(match.id, { grade: gradeVal, isDirty: true, updatedAt: now, isDeleted: false });
+                    await db.grades.update(match.id, { grade: gradeVal, syncKey: targetSyncKey || match.syncKey, isDirty: true, updatedAt: now, isDeleted: false });
                 } else {
                     // Insert new grade
                     await db.grades.add({
@@ -222,17 +250,15 @@ export default function ExamsManager() {
             triggerAutoSync();
 
             // 3. Best-effort direct Firebase write (non-blocking)
-            const targetSyncKey = (selectedExam.syncKey && selectedExam.syncKey !== 'MASTER_ACCESS' && selectedExam.syncKey !== 'ADMIN_MODE')
-                ? selectedExam.syncKey
-                : currentSyncKey;
+            const targetSyncKey = resolveTargetSyncKey(selectedExam.syncKey, childIdStr);
 
-            if (navigator.onLine && examId && targetSyncKey && targetSyncKey !== 'MASTER_ACCESS' && targetSyncKey !== 'ADMIN_MODE') {
+            if (navigator.onLine && examId && !isPrivilegedKey(targetSyncKey)) {
                 const gradeDocRef = doc(firestore, 'Osras', targetSyncKey, 'exams', examId, 'grades', childIdStr);
 
                 if (gradeVal === "") {
                     // Delete from Firebase
                     deleteDoc(gradeDocRef).catch(err => {
-                        console.warn('🎓 [GradeSync] Direct Firebase delete failed:', err.message);
+                        console.warn(' [GradeSync] Direct Firebase delete failed:', err.message);
                     });
                 } else {
                     // Write encrypted grade to Firebase
@@ -254,7 +280,7 @@ export default function ExamsManager() {
                             await db.grades.update(freshMatch.id, { isDirty: false, updatedAt: new Date().toISOString() });
                         }
                     }).catch(err => {
-                        console.warn('🎓 [GradeSync] Direct Firebase write failed, sync pipeline will retry:', err.message);
+                        console.warn(' [GradeSync] Direct Firebase write failed, sync pipeline will retry:', err.message);
                     });
                 }
             }
@@ -272,17 +298,20 @@ export default function ExamsManager() {
     };
 
     return (
-        <div className="min-h-screen bg-slate-50 pb-32 font-sans" dir="rtl">
-            <header className="bg-white/80 backdrop-blur-md p-4 shadow-sm mb-6 rounded-b-[2.5rem] sticky top-0 z-50">
+        <div className="min-h-screen coptic-cream-surface pb-32 font-sans" dir="rtl">
+            <header
+                className="text-white p-4 shadow-lg mb-6 rounded-b-[2rem] sticky top-0 z-50 border-b border-amber-400/30"
+                style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 72%, #8C621E 100%)' }}
+            >
                 <div className="max-w-4xl mx-auto flex items-center gap-3">
-                    <button onClick={handleBack} aria-label="رجوع" className="w-10 h-10 bg-slate-100 rounded-full flex items-center justify-center hover:bg-slate-200 transition-colors shrink-0">
-                        <ChevronRight size={20} className="text-slate-600" />
+                    <button onClick={handleBack} aria-label="رجوع" className="w-10 h-10 bg-white/15 border border-white/20 rounded-full flex items-center justify-center hover:bg-white/25 transition-colors shrink-0 cursor-pointer">
+                        <ChevronRight size={20} className="text-white" />
                     </button>
                     <div>
-                        <h1 className="text-lg font-black text-slate-800 flex items-center gap-2">
-                            <Award className="text-amber-500" size={24} /> رصد الامتحانات
+                        <h1 className="font-calligraphic text-lg font-black text-amber-100 flex items-center gap-2">
+                            <Award className="text-amber-300" size={22} /> رصد الامتحانات
                         </h1>
-                        <p className="text-xs font-bold text-slate-500">تقييم المخدومين في الحفظ والألحان</p>
+                        <p className="text-xs font-bold text-indigo-100/90">تقييم المخدومين في الحفظ والألحان</p>
                     </div>
                 </div>
             </header>

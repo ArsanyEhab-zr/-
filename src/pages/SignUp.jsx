@@ -20,7 +20,7 @@ export default function SignUp() {
     });
     const [isUploadingImg, setIsUploadingImg] = useState(false);
 
-    // 🌟 جلب الخدمات والأسر من الفايربيز مباشرة (بدون Dexie عشان اليوزر لسه مسجلش)
+    // جلب الخدمات والأسر من الفايربيز مباشرة (بدون Dexie عشان اليوزر لسه مسجلش)
     useEffect(() => {
         const fetchServices = async () => {
             try {
@@ -49,19 +49,19 @@ export default function SignUp() {
 
         setIsSubmitting(true);
         try {
-            // 🌟 إرسال الطلب لغرفة الانتظار في الفايربيز
+            // إرسال الطلب لغرفة الانتظار في الفايربيز
             // جوه دالة handleSubmit
             await addDoc(collection(firestore, "JoinRequests"), {
                 name: formData.name,
                 phone: formData.phone,
-                // ❌ سطر الباسوورد اتمسح من هنا خلاص عشان ميعملش إيرور
+                // سطر الباسوورد اتمسح من هنا خلاص عشان ميعملش إيرور
                 serviceName: formData.selectedService,
                 osraName: formData.selectedOsra,
                 profileImage: formData.profileImage,
                 status: "pending",
                 createdAt: serverTimestamp()
             });
-            alert("تم إرسال طلبك بنجاح! 🎉 في انتظار موافقة أمين الخدمة أو الكاهن.");
+            alert("تم إرسال طلبك بنجاح! في انتظار موافقة أمين الخدمة أو الكاهن.");
             navigate('/login'); // نرجعه للوجين
         } catch (error) {
             console.error("خطأ:", error);
@@ -102,7 +102,7 @@ export default function SignUp() {
                                 onChange={(e) => setFormData({ ...formData, phone: e.target.value })} />
                         </div>
 
-                        {/* 🌟 رفع الصورة الشخصية */}
+                        {/* رفع الصورة الشخصية */}
                         <div className="relative bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col items-center justify-center gap-3">
                             {formData.profileImage ? (
                                 <div className="relative w-20 h-20">
@@ -139,7 +139,7 @@ export default function SignUp() {
                         </div>
 
 
-                        {/* 🌟 اختيار الخدمة */}
+                        {/* اختيار الخدمة */}
                         <div className="relative">
                             <Layers className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} />
                             <select required className="w-full pl-4 pr-12 py-3 rounded-2xl bg-slate-50 border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none font-bold text-sm appearance-none"
@@ -151,7 +151,7 @@ export default function SignUp() {
                             </select>
                         </div>
 
-                        {/* 🌟 اختيار الأسرة (بتظهر بناءً على الخدمة اللي اختارها) */}
+                        {/* اختيار الأسرة (بتظهر بناءً على الخدمة اللي اختارها) */}
                         {formData.selectedService && (
                             <div className="relative animate-in fade-in slide-in-from-top-2">
                                 <ShieldCheck className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} />

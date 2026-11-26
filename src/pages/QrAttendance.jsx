@@ -8,11 +8,11 @@ import {
     Camera, CameraOff, Trash2, ArrowRight, Volume2, VolumeX,
     RotateCcw, ScanLine, CheckCircle2, XCircle, X,
     Church, BookOpen, Calendar, ChevronLeft, Save, Music,
-    Users, QrCode, ClipboardList, Sparkles, PartyPopper, Loader2
+    Users, User, QrCode, ClipboardList, Sparkles, PartyPopper, Loader2
 } from 'lucide-react';
 
 // ─────────────────────────────────────────────
-// 📋 Stage Constants
+// Stage Constants
 // ─────────────────────────────────────────────
 const STAGE = {
     CONFIG: 'config',
@@ -21,22 +21,26 @@ const STAGE = {
 };
 
 const EVENT_TYPES = [
-    { id: 'liturgy', label: 'القداس', icon: Church, color: 'from-blue-600 to-indigo-600', bg: 'bg-blue-500/10', border: 'border-blue-500/20', text: 'text-blue-400', emoji: '⛪' },
-    { id: 'service', label: 'الخدمة', icon: BookOpen, color: 'from-emerald-600 to-teal-600', bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', text: 'text-emerald-400', emoji: '📖' },
-    { id: 'tasbeha', label: 'التسبحة', icon: Music, color: 'from-purple-600 to-fuchsia-600', bg: 'bg-purple-500/10', border: 'border-purple-500/20', text: 'text-purple-400', emoji: '🎵' },
+    { id: 'liturgy', label: 'القداس', icon: Church, color: 'from-blue-600 to-indigo-600', bg: 'bg-blue-500/10', border: 'border-blue-500/20', text: 'text-blue-400' },
+    { id: 'service', label: 'الخدمة', icon: BookOpen, color: 'from-emerald-600 to-teal-600', bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', text: 'text-emerald-400' },
+    { id: 'tasbeha', label: 'التسبحة', icon: Music, color: 'from-purple-600 to-fuchsia-600', bg: 'bg-purple-500/10', border: 'border-purple-500/20', text: 'text-purple-400' },
 ];
 
 // ─────────────────────────────────────────────
-// 📸 Production QR Attendance Component
+// Production QR Attendance Component
 // ─────────────────────────────────────────────
+const getLocalDateString = (d = new Date()) => {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
 export default function QrAttendance() {
     const navigate = useNavigate();
     const { triggerAutoSync } = useAutoSync();
 
-    // ─── Session Config State ───
+    // Session Config State
     const [stage, setStage] = useState(STAGE.CONFIG);
     const [eventType, setEventType] = useState(null); // 'liturgy' | 'service' | 'tasbeha'
-    const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split('T')[0]);
+    const [selectedDate, setSelectedDate] = useState(() => getLocalDateString());
 
     // ─── Save State ───
     const [isSaving, setIsSaving] = useState(false);
@@ -75,27 +79,47 @@ export default function QrAttendance() {
         setIsSaving(true);
 
         try {
-            const currentSyncKey = localStorage.getItem('currentSyncKey');
+            const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
+            const isPrivilegedKey = ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(currentSyncKey);
             const now = new Date().toISOString();
             const type = eventType; // 'liturgy' | 'service' | 'tasbeha'
+            const sessionId = type;
             const date = selectedDate;
-            const childIds = scanner.scannedList.map(item => item.childId);
 
-            // ─── Fetch existing attendance for this date to prevent duplicates ───
+            // Resolve every scanned ID through `mergedIntoCode` / `aliasIds` defensively
+            const resolvedIdsSet = new Set();
+            for (const item of scanner.scannedList) {
+                let targetId = String(item.childId || '').trim();
+                if (!targetId) continue;
+                const rec = await db.children.get(targetId);
+                if (rec && (rec.isDeleted || rec.deleted) && (rec.mergedIntoCode || rec.mergedInto)) {
+                    targetId = String(rec.mergedIntoCode || rec.mergedInto).trim();
+                }
+                resolvedIdsSet.add(targetId);
+            }
+            const childIds = Array.from(resolvedIdsSet);
+
+            // Fetch existing attendance for this date+session
             const existingRecords = await db.attendance
                 .where('date').equals(date)
                 .toArray();
-            const existingActive = existingRecords.filter(r => !r.isDeleted);
-            const alreadyRecordedSet = new Set(
-                existingActive
-                    .filter(r => r.type === type)
-                    .map(r => String(r.childId))
-            );
+            const existingActive = existingRecords.filter(r => !r.isDeleted && !r.deleted);
+            const existingByChildForSession = new Map();
+            for (const r of existingActive) {
+                if (String(r.sessionId || r.sessionKey || r.type) === sessionId) {
+                    existingByChildForSession.set(String(r.childId), r);
+                }
+            }
 
-            // Filter out children already recorded for this date+type
-            const newChildIds = childIds.filter(id => !alreadyRecordedSet.has(String(id)));
+            // Allow overwriting `absent` or `excused` -> `present`; skip ONLY if already `present`!
+            const idsToMarkPresent = childIds.filter(id => {
+                const ex = existingByChildForSession.get(String(id));
+                if (!ex) return true;
+                const st = String(ex.status || 'present').toLowerCase();
+                return st === 'absent' || st === 'excused' || st === 'unmarked';
+            });
 
-            if (newChildIds.length === 0) {
+            if (idsToMarkPresent.length === 0) {
                 setSaveResult({
                     success: false,
                     count: 0,
@@ -105,88 +129,94 @@ export default function QrAttendance() {
                 return;
             }
 
-            // ─── Atomic Transaction: Insert Attendance + Update Children ───
+            let savedCount = 0;
+
             await db.transaction('rw', db.attendance, db.children, async () => {
-                for (const childId of newChildIds) {
+                for (const childId of idsToMarkPresent) {
                     const child = await db.children.get(childId);
-                    const syncKeyToUse = (currentSyncKey && currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE')
-                        ? currentSyncKey
-                        : (child?.syncKey || currentSyncKey || '');
+                    const syncKeyToUse = String(child?.syncKey || (!isPrivilegedKey ? currentSyncKey : '')).trim();
+                    if (!syncKeyToUse || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(syncKeyToUse)) {
+                        continue;
+                    }
 
-                    // 1. Insert attendance record
-                    await db.attendance.add({
-                        date,
-                        childId,
-                        type,
-                        syncKey: syncKeyToUse,
-                        isDirty: true,
-                        updatedAt: now,
-                        isDeleted: false,
-                    });
-
-                    // 2. Update child record (streak + last_liturgy/last_service/last_tasbeha)
-                    if (child && !child.isDeleted) {
-                        const field = type === 'liturgy' ? 'last_liturgy' : type === 'tasbeha' ? 'last_tasbeha' : 'last_service';
-                        const updates = {
+                    const existingRow = existingByChildForSession.get(String(childId));
+                    if (existingRow) {
+                        // Overwrite absent/excused -> present cleanly!
+                        await db.attendance.update(existingRow.id, {
+                            status: 'present',
+                            sessionId,
+                            sessionKey: sessionId,
+                            syncKey: syncKeyToUse,
+                            isDirty: true,
+                            isDeleted: false,
+                            updatedAt: now
+                        });
+                    } else {
+                        await db.attendance.add({
+                            date,
+                            childId,
+                            type,
+                            sessionId,
+                            sessionKey: sessionId,
+                            status: 'present',
+                            syncKey: syncKeyToUse,
                             isDirty: true,
                             updatedAt: now,
-                        };
+                            isDeleted: false,
+                        });
+                    }
+                    savedCount++;
 
-                        // Update last attendance date if this is newer or not set
+                    if (child && !child.isDeleted && !child.deleted) {
+                        const field = type === 'liturgy' ? 'last_liturgy' : type === 'tasbeha' ? 'last_tasbeha' : 'last_service';
+                        const updates = { isDirty: true, updatedAt: now };
                         if (!child[field] || date >= child[field]) {
                             updates[field] = date;
                         }
-
-                        // Increment streak only if this is the child's first active attendance for this date
-                        const childExistingForDate = existingActive.filter(r => String(r.childId) === String(childId));
-                        if (childExistingForDate.length === 0) {
+                        const childPresentToday = existingActive.filter(
+                            r => String(r.childId) === String(childId) && (!r.status || r.status === 'present')
+                        );
+                        if (childPresentToday.length === 0) {
                             updates.streak = (child.streak || 0) + 1;
                         }
-
                         await db.children.update(childId, updates);
                     }
                 }
             });
 
-            // ─── Post-Save: trigger sync + show success ───
             triggerAutoSync();
 
-            const skipped = childIds.length - newChildIds.length;
-            let message = `✅ تم تسجيل حضور ${newChildIds.length} مخدوم بنجاح!`;
+            const skipped = childIds.length - savedCount;
+            let message = `تم تسجيل حضور ${savedCount} مخدوم بنجاح!`;
             if (skipped > 0) {
-                message += `\n⚠️ تم تخطي ${skipped} مخدوم (مسجلين بالفعل).`;
+                message += `\nتم تخطي ${skipped} مخدوم (مسجلين حضور بالفعل).`;
             }
-
-            console.log('💾 [QrAttendance] Saved:', {
-                date, type, saved: newChildIds.length, skipped, syncKey: currentSyncKey,
-            });
 
             setSaveResult({
                 success: true,
-                count: newChildIds.length,
+                count: savedCount,
                 message,
             });
-
         } catch (err) {
-            console.error('❌ [QrAttendance] Save error:', err);
+            console.error('[QrAttendance] Save error:', err);
             setSaveResult({
                 success: false,
                 count: 0,
-                message: `❌ حصل خطأ أثناء الحفظ: ${err.message}`,
+                message: `حصل خطأ أثناء الحفظ: ${err.message}`,
             });
         } finally {
             setIsSaving(false);
         }
     }, [isSaving, scanner.scannedList, scanner.scannedCount, eventType, selectedDate, triggerAutoSync]);
 
-    // ─── Dismiss save result and reset session ───
+    // Dismiss save result and reset session
     const handleDismissSaveResult = useCallback(() => {
         const wasSuccess = saveResult?.success;
         setSaveResult(null);
         if (wasSuccess) {
             scanner.clearAll();
             setEventType(null);
-            setSelectedDate(new Date().toISOString().split('T')[0]);
+            setSelectedDate(getLocalDateString());
             setStage(STAGE.CONFIG);
         }
     }, [saveResult, scanner]);
@@ -417,7 +447,7 @@ export default function QrAttendance() {
                                             ) : (
                                                 <>
                                                     <Camera size={22} />
-                                                    فتح الكاميرا 📸
+                                                    فتح الكاميرا
                                                 </>
                                             )}
                                         </button>
@@ -489,8 +519,9 @@ export default function QrAttendance() {
                                         <Users size={20} className="text-emerald-400" />
                                     </div>
                                     <div>
-                                        <p className="text-sm font-black text-white">
-                                            ✅ {scanner.scannedCount} تم مسحهم
+                                        <p className="text-sm font-black text-white flex items-center gap-1.5">
+                                            <CheckCircle2 size={15} className="text-emerald-400" />
+                                            <span>{scanner.scannedCount} تم مسحهم</span>
                                         </p>
                                         <p className="text-[10px] text-slate-500 font-bold">
                                             {activeEventConfig.label} — {selectedDate}
@@ -543,13 +574,13 @@ export default function QrAttendance() {
                                     <p className="text-2xl font-black text-blue-400">
                                         {scanner.scannedList.filter(s => s.gender === 'بنت').length}
                                     </p>
-                                    <p className="text-[10px] font-black text-blue-400/60 mt-0.5">بنات 👧</p>
+                                    <p className="text-[10px] font-black text-blue-400/60 mt-0.5">بنات </p>
                                 </div>
                                 <div className="flex-1 bg-indigo-500/10 border border-indigo-500/20 rounded-2xl p-3 text-center">
                                     <p className="text-2xl font-black text-indigo-400">
                                         {scanner.scannedList.filter(s => s.gender !== 'بنت').length}
                                     </p>
-                                    <p className="text-[10px] font-black text-indigo-400/60 mt-0.5">ولاد 👦</p>
+                                    <p className="text-[10px] font-black text-indigo-400/60 mt-0.5">ولاد </p>
                                 </div>
                             </div>
                         </div>
@@ -595,8 +626,8 @@ export default function QrAttendance() {
                                             style={{ animationDelay: `${index * 20}ms` }}
                                         >
                                             <div className="flex items-center gap-3">
-                                                <div className="w-10 h-10 rounded-full bg-indigo-500/15 flex items-center justify-center border border-indigo-500/20 text-lg">
-                                                    {item.gender === 'بنت' ? '👧' : '👦'}
+                                                <div className="w-10 h-10 rounded-full bg-indigo-500/15 flex items-center justify-center border border-indigo-500/20">
+                                                    <User size={18} className={item.gender === 'بنت' ? 'text-pink-400' : 'text-indigo-300'} />
                                                 </div>
                                                 <div>
                                                     <p className="text-sm font-black text-slate-200">{item.name}</p>
@@ -674,7 +705,7 @@ export default function QrAttendance() {
                         <h2 className={`text-lg font-black text-center mb-2 ${
                             saveResult.success ? 'text-emerald-400' : 'text-red-400'
                         }`}>
-                            {saveResult.success ? 'تم الحفظ بنجاح! 🎉' : 'حصلت مشكلة'}
+                            {saveResult.success ? 'تم الحفظ بنجاح! ' : 'حصلت مشكلة'}
                         </h2>
 
                         {/* Message */}

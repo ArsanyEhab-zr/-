@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { db } from '../db/database';
-// 🌟 ضفنا أيقونة Plus عشان زرار إضافة المهمة الجديدة
+// ضفنا أيقونة Plus عشان زرار إضافة المهمة الجديدة
 import { ArrowRight, Check, Square, Calendar, CalendarDays, Plus, Edit, Trash2, X, PlusCircle, Link, MapPin, SearchCheck, MessageCircleWarning, ShieldAlert, BadgeCent, User, CheckCircle2, Circle, MessageSquare, Save, Globe } from 'lucide-react';
 import useAutoSync from '../hooks/useAutoSync';
+import { syncDataWithCloud } from '../db/sync';
 import { format } from 'date-fns';
 import { ar } from 'date-fns/locale';
 
@@ -14,7 +15,7 @@ export default function EventDetailsPage() {
     const [event, setEvent] = useState(null);
     const servantData = JSON.parse(localStorage.getItem('currentServant') || '{}');
 
-    // 🌟 حالات التعديل 
+    // حالات التعديل
     const [isEditing, setIsEditing] = useState(false);
     const [editData, setEditData] = useState({ title: '', date: '', price: '', tasks: [] });
     const [newTaskTitle, setNewTaskTitle] = useState(''); // للمهمة الجديدة
@@ -43,7 +44,7 @@ export default function EventDetailsPage() {
                 if (isNowCompleted) {
                     const userNote = prompt("أضف ملاحظة (اختياري): \nمثال: تم شراء الكمية بزيادة ٢ كيلو");
 
-                    // 🌟🔥 حل المشكلة: لو داس "إلغاء"، هنوقف الدالة فوراً ونرجع المهمة زي ما هي من غير أي تغيير
+                    // حل المشكلة: لو داس "إلغاء"، هنوقف الدالة فوراً ونرجع المهمة زي ما هي من غير أي تغيير
                     if (userNote === null) return task;
 
                     note = userNote.trim(); // لو داس موافق من غير ما يكتب، هتبقا فاضية عادي
@@ -69,7 +70,7 @@ export default function EventDetailsPage() {
         setEvent(updatedEvent);
     };
 
-    // 🌟 دوال إدارة المهام في وضع التعديل 
+    // دوال إدارة المهام في وضع التعديل
     const handleUpdateEditTask = (taskId, newTitle) => {
         const updatedTasks = editData.tasks.map(t => t.id === taskId ? { ...t, title: newTitle } : t);
         setEditData({ ...editData, tasks: updatedTasks });
@@ -94,10 +95,15 @@ export default function EventDetailsPage() {
     };
 
     const handleDeleteEvent = async () => {
-        if (window.confirm("⚠️ متأكد إنك عايز تلغي الحدث ده وتمسحه نهائياً؟ مفيش تراجع!")) {
+        if (window.confirm(" متأكد إنك عايز تلغي الحدث ده وتمسحه نهائياً؟ مفيش تراجع!")) {
             const now = new Date().toISOString();
             await db.events.update(id, { isDeleted: true, isDirty: true, updatedAt: now });
-            triggerAutoSync();
+            if (navigator.onLine) {
+                await Promise.race([
+                    syncDataWithCloud().catch(err => console.warn('[EventDetailsPage] Delete sync error:', err?.message)),
+                    new Promise(resolve => setTimeout(resolve, 1500))
+                ]);
+            }
             alert("تم إلغاء الحدث بنجاح");
             navigate(-1);
         }
@@ -106,7 +112,7 @@ export default function EventDetailsPage() {
     const handleSaveEdit = async () => {
         if (!editData.title || !editData.date) return alert("الاسم والتاريخ مطلوبين");
         const now = new Date().toISOString();
-        // 🌟 بنحفظ كل حاجة، شاملة المهام بعد التعديل
+        // بنحفظ كل حاجة، شاملة المهام بعد التعديل
         const updatedEvent = {
             ...event,
             title: editData.title,
@@ -159,7 +165,7 @@ export default function EventDetailsPage() {
                             <h2 className="text-2xl font-black text-white mb-4">{event?.title || ''}</h2>
                             <div className="space-y-3 text-sm font-bold text-indigo-200">
                                 <p className="flex items-center gap-2"><CalendarDays size={16} className="text-indigo-400" /> {event?.date ? format(new Date(event.date), 'EEEE، d MMMM yyyy', { locale: ar }) : 'بدون تاريخ'}</p>
-                                <p className="flex items-center gap-2 bg-emerald-500/10 text-emerald-400 p-2 rounded-xl w-fit"><span className="text-lg leading-none">💰</span> السعر: {event?.price || 'مجانًا'}</p>
+                                <p className="flex items-center gap-2 bg-emerald-500/10 text-emerald-400 p-2 rounded-xl w-fit"><BadgeCent size={16} /> السعر: {event?.price || 'مجانًا'}</p>
                                 <p className="flex items-center gap-2 opacity-70"><User size={16} className="text-indigo-400" /> أُضيف بواسطة: {event?.createdBy || 'غير معروف'}</p>
                             </div>
 
@@ -191,7 +197,7 @@ export default function EventDetailsPage() {
                     )}
                 </div>
 
-                {/* 🌟 قسم المهام (الوضع العادي / وضع التعديل) */}
+                {/* قسم المهام (الوضع العادي / وضع التعديل) */}
                 <div>
                     <h3 className="text-lg font-black text-white mb-4 flex items-center gap-2">
                         <MapPin className="text-emerald-400" /> {isEditing ? 'تعديل المهام' : 'قائمة المهام'}
@@ -231,7 +237,7 @@ export default function EventDetailsPage() {
                             )}
                         </div>
                     ) : (
-                        /* 🌟 لو بيعدل: نعرض مربعات تعديل وحذف وإضافة للمهام */
+                        /* لو بيعدل: نعرض مربعات تعديل وحذف وإضافة للمهام */
                         <div className="space-y-3 animate-in fade-in slide-in-from-bottom-2">
                             {editData.tasks.map(task => (
                                 <div key={task.id} className="flex items-center gap-2 p-3 bg-slate-800/80 rounded-xl border border-indigo-500/30">

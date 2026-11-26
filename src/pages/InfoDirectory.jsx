@@ -2,32 +2,39 @@ import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import { Link } from 'react-router-dom';
-import { Search, Phone, Info, ChevronLeft, Gift, Cake } from 'lucide-react';
+import { Search, Phone, Info, ChevronLeft, Gift, Cake, User } from 'lucide-react';
 import BottomNav from '../components/BottomNav';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 
 export default function InfoDirectory() {
     const [activeFilter, setActiveFilter] = useState("all");
     const [searchQuery, setSearchQuery] = useState("");
     const [selectedMonthFilter, setSelectedMonthFilter] = useState("all");
 
-    // 🔐 عزل البيانات: كل أسرة تشوف أطفالها بس
+    // عزل البيانات: كل أسرة تشوف أطفالها بس
     const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
-    const children = useLiveQuery(() => {
+    const children = useLiveQuery(async () => {
+        let kids = [];
+        let active = [];
         if (isMaster) {
-            return searchQuery
-                ? db.children.where('name').startsWithIgnoreCase(searchQuery).toArray()
-                : db.children.toArray();
+            kids = await db.children.toArray();
+            active = getActiveValidChildren(kids);
+        } else if (!currentSyncKey) {
+            return [];
+        } else {
+            kids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
+            active = getActiveValidChildren(kids, null, { syncKey: currentSyncKey });
         }
-        if (!currentSyncKey) return [];
-        return db.children.where('syncKey').equals(currentSyncKey).toArray()
-            .then(arr => searchQuery
-                ? arr.filter(c => c.name?.toLowerCase().startsWith(searchQuery.toLowerCase()))
-                : arr);
+        if (searchQuery.trim()) {
+            const q = searchQuery.trim().toLowerCase();
+            return active.filter(c => String(c.name || '').toLowerCase().includes(q));
+        }
+        return active;
     }, [searchQuery, currentSyncKey, isMaster]);
 
-    // 🌟 دالة لاستخراج شهر الميلاد للفلترة
+    // دالة لاستخراج شهر الميلاد للفلترة
     const getBirthMonth = (child) => {
         if (child.birthMonth) return child.birthMonth;
         if (!child.birthDate) return null;
@@ -41,7 +48,7 @@ export default function InfoDirectory() {
         return null;
     };
 
-    // 🌟 دالة لاكتشاف لو عيد ميلاد البطل النهارده!
+    // دالة لاكتشاف لو عيد ميلاد البطل النهارده!
     const isBirthdayToday = (birthDateStr) => {
         if (!birthDateStr) return false;
         const str = String(birthDateStr);
@@ -82,14 +89,14 @@ export default function InfoDirectory() {
     }) || [];
 
     const getDisplayPhone = (child) => {
-        if (child.whatsappTarget === 'child' && child.childPhone) return `📱 ${child.childPhone}`;
-        if (child.whatsappTarget === 'father' && child.fatherPhone) return `👨 ${child.fatherPhone}`;
-        if (child.whatsappTarget === 'mother' && child.motherPhone) return `👩 ${child.motherPhone}`;
+        if (child.whatsappTarget === 'child' && child.childPhone) return ` ${child.childPhone}`;
+        if (child.whatsappTarget === 'father' && child.fatherPhone) return ` ${child.fatherPhone}`;
+        if (child.whatsappTarget === 'mother' && child.motherPhone) return ` ${child.motherPhone}`;
         
-        if (child.childPhone) return `📱 ${child.childPhone}`;
-        if (child.fatherPhone) return `👨 ${child.fatherPhone}`;
-        if (child.motherPhone) return `👩 ${child.motherPhone}`;
-        if (child.phone) return `📞 ${child.phone}`;
+        if (child.childPhone) return ` ${child.childPhone}`;
+        if (child.fatherPhone) return ` ${child.fatherPhone}`;
+        if (child.motherPhone) return ` ${child.motherPhone}`;
+        if (child.phone) return ` ${child.phone}`;
         return 'لا يوجد تليفون';
     };
 
@@ -105,20 +112,20 @@ export default function InfoDirectory() {
         <div className="min-h-screen bg-slate-50 pb-32 font-sans" dir="rtl">
             <header className="bg-white/80 backdrop-blur-md p-4 shadow-sm mb-6 rounded-b-4xl">
                 <div className="max-w-4xl mx-auto">
-                    {/* 🔍 البحث بالاسم */}
+                    {/* البحث بالاسم */}
                     <div className="relative mb-4">
                         <Search className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                         <input type="text" placeholder="ابحث في الدليل بالاسم..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full pr-10 pl-4 py-2.5 rounded-full bg-slate-100 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500/30" />
                     </div>
 
-                    {/* 👦👧 فلتر النوع */}
+                    {/* فلتر النوع */}
                     <div className="flex gap-2 justify-center mb-3">
-                        {[{ id: "all", label: "الكل 🌟" }, { id: "boys", label: "ولاد 👦" }, { id: "girls", label: "بنات 👧" }].map(f => (
+                        {[{ id: "all", label: "الكل " }, { id: "boys", label: "ولاد " }, { id: "girls", label: "بنات " }].map(f => (
                             <button key={f.id} onClick={() => setActiveFilter(f.id)} className={`flex-1 px-4 py-2 rounded-full text-xs font-black transition-all ${activeFilter === f.id ? "bg-emerald-600 text-white shadow-md" : "bg-slate-100 text-slate-600"}`}>{f.label}</button>
                         ))}
                     </div>
 
-                    {/* 🎂 فلتر شهور أعياد الميلاد */}
+                    {/* فلتر شهور أعياد الميلاد */}
                     <div className="flex gap-2 overflow-x-auto pb-2 [&::-webkit-scrollbar]:hidden">
                         {monthsOptions.map(m => (
                             <button key={m.id} onClick={() => setSelectedMonthFilter(m.id)} className={`shrink-0 px-4 py-1.5 rounded-full text-[10px] font-black transition-all ${selectedMonthFilter === m.id ? 'bg-amber-500 text-white shadow-md' : 'bg-white border border-slate-200 text-slate-600'}`}>
@@ -149,8 +156,8 @@ export default function InfoDirectory() {
                                 <Link key={child.id} to={`/info/${child.id}`} className={`p-4 rounded-3xl shadow-sm border flex items-center gap-4 transition-all relative overflow-hidden ${isBday ? 'bg-linear-to-l from-yellow-50 to-amber-100 border-yellow-400 shadow-yellow-200/50 scale-[1.02]' : 'bg-white border-slate-100 hover:border-emerald-200'}`}>
                                     {isBday && <div className="absolute top-0 left-0 w-full h-1.5 bg-linear-to-r from-yellow-400 via-pink-500 to-yellow-400 animate-pulse"></div>}
 
-                                    <div className={`w-14 h-14 rounded-full flex items-center justify-center text-2xl overflow-hidden shadow-inner ${isBday ? 'bg-yellow-200 border-2 border-yellow-400' : 'bg-slate-100'}`}>
-                                        {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="object-cover w-full h-full" alt={child.name} /> : (child.gender === 'بنت' ? '👧' : '👦')}
+                                    <div className={`w-14 h-14 rounded-full flex items-center justify-center overflow-hidden shadow-inner shrink-0 ${isBday ? 'bg-yellow-200 border-2 border-yellow-400' : 'bg-slate-100'}`}>
+                                        {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="object-cover w-full h-full" alt={child.name} /> : <User size={24} className={child.gender === 'بنت' ? 'text-pink-500' : 'text-[#1B2A59]'} />}
                                     </div>
 
                                     <div className="flex-1">

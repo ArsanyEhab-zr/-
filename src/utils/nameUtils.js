@@ -237,22 +237,25 @@ export function getAllConfiguredOsras(appSettingsInput = null) {
     const result = [];
     const seenKeys = new Set();
 
-    if (Array.isArray(settings.khedmas)) {
-        for (const khedma of settings.khedmas) {
-            if (!khedma || !Array.isArray(khedma.osras)) continue;
-            for (const osra of khedma.osras) {
-                if (!osra || !osra.syncKey) continue;
-                const key = String(osra.syncKey).trim();
-                if (!key || seenKeys.has(key)) continue;
-                seenKeys.add(key);
-                result.push({
-                    ...osra,
-                    syncKey: key,
-                    name: osra.name || key,
-                    serviceId: khedma.id || osra.serviceId || '',
-                    serviceName: khedma.name || 'خدمة مدارس الأحد'
-                });
-            }
+    const parentGroups = [
+        ...(Array.isArray(settings.services) ? settings.services : []),
+        ...(Array.isArray(settings.khedmas) ? settings.khedmas : [])
+    ];
+
+    for (const khedma of parentGroups) {
+        if (!khedma || !Array.isArray(khedma.osras)) continue;
+        for (const osra of khedma.osras) {
+            if (!osra || !osra.syncKey) continue;
+            const key = String(osra.syncKey).trim();
+            if (!key || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            result.push({
+                ...osra,
+                syncKey: key,
+                name: osra.name || key,
+                serviceId: khedma.id || osra.serviceId || '',
+                serviceName: khedma.name || 'مدرسة كينونيا للشمامسة والألحان'
+            });
         }
     }
 
@@ -262,15 +265,13 @@ export function getAllConfiguredOsras(appSettingsInput = null) {
             const key = String(osra.syncKey).trim();
             if (!key || seenKeys.has(key)) continue;
             seenKeys.add(key);
-            const parentKhedma = Array.isArray(settings.khedmas)
-                ? settings.khedmas.find(k => k.id === osra.serviceId)
-                : null;
+            const parentKhedma = parentGroups.find(k => k && k.id === osra.serviceId);
             result.push({
                 ...osra,
                 syncKey: key,
                 name: osra.name || key,
                 serviceId: osra.serviceId || parentKhedma?.id || '',
-                serviceName: parentKhedma?.name || osra.serviceName || 'خدمة مدارس الأحد'
+                serviceName: parentKhedma?.name || osra.serviceName || 'مدرسة كينونيا للشمامسة والألحان'
             });
         }
     }

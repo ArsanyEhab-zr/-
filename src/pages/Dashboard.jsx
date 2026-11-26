@@ -9,7 +9,7 @@ import { collection, getDocs, onSnapshot, collectionGroup, setDoc, doc, addDoc, 
 import { firestore } from '../db/firebase';
 import { encryptData, decryptData } from '../encryption';
 import {
-    BarChart3, Users, ArrowRight,
+    BarChart3, Users, User, ArrowRight, TrendingUp, TrendingDown,
     ImagePlus, Loader2, Sparkles, BookOpen, UserPlus, Edit3, Trash2,
     Lock, Shirt, MapPin, DatabaseBackup, Save, FileSpreadsheet, ChevronRight, Phone, Search, Map as MapIcon, Calendar, Briefcase, StickyNote, Camera,
     LogOut, ShieldAlert, Download, AlertTriangle, RefreshCw, Music, CloudUpload, UserCheck, ClipboardList, Printer, Upload
@@ -32,13 +32,13 @@ import {
     normalizeToValidSyncKey,
     parseTimestampMs
 } from '../utils/nameUtils';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 import {
     compressImageToBase64,
     handleImageError,
     ensureExcelSafeImage,
     sanitizeExcelRow,
     getAvatarUrl,
-    repairAllExistingImages,
     isValidProfilePic
 } from '../utils/imageUtils';
 import SmartAlertsCard from '../components/SmartAlertsCard';
@@ -138,7 +138,7 @@ export default function Dashboard() {
         return '';
     }, [isMaster, currentSyncKey, selectedAdminClass]);
 
-    // 🧹 Physical purge of any duplicate attendance rows in db.attendance on mount
+    // Physical purge of any duplicate attendance rows in db.attendance on mount
     useEffect(() => {
         const purgeDuplicateAttendance = async () => {
             try {
@@ -176,7 +176,7 @@ export default function Dashboard() {
                 }
 
                 if (idsToDelete.length > 0) {
-                    console.log(`[Dashboard] 🧹 Purged ${idsToDelete.length} duplicate attendance rows from Dexie.`);
+                    console.log(`[Dashboard] Purged ${idsToDelete.length} duplicate attendance rows from Dexie.`);
                     await db.attendance.bulkDelete(idsToDelete);
                 }
             } catch (err) {
@@ -197,36 +197,17 @@ export default function Dashboard() {
         let rawKids = [];
         if (currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE') {
             rawKids = await db.children.toArray();
+            return getActiveValidChildren(rawKids, allOsras);
         } else if (currentSyncKey === 'STAGE_ADMIN') {
             if (allowedClasses.length === 0) return [];
             rawKids = await db.children.where('syncKey').anyOf(allowedClasses).toArray();
+            return getActiveValidChildren(rawKids, allOsras, { allowedSyncKeys: allowedClasses });
         } else if (currentSyncKey) {
             rawKids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
+            return getActiveValidChildren(rawKids, allOsras, { syncKey: currentSyncKey });
         }
-
-        const seenIds = new Set();
-        const seenStrictKeys = new Set();
-        const dedupedKids = [];
-
-        for (const c of rawKids) {
-            if (!c || c.isDeleted) continue;
-
-            const cId = String(c.id || '').trim();
-            if (!cId || seenIds.has(cId)) continue;
-
-            // CRITICAL (Part 3): Only deduplicate in memory if exact same ID or strict 4-part name + non-empty phone in same class
-            const strictKey = buildStrictDuplicateKey(c, c.syncKey);
-            if (strictKey && seenStrictKeys.has(strictKey)) {
-                continue;
-            }
-
-            seenIds.add(cId);
-            if (strictKey) seenStrictKeys.add(strictKey);
-            dedupedKids.push(c);
-        }
-
-        return dedupedKids;
-    }, [currentSyncKey]);
+        return [];
+    }, [currentSyncKey, allowedClasses.join(','), allOsras]);
 
     const scopedChildren = useMemo(() => {
         if (!rawChildren) return [];
@@ -243,7 +224,7 @@ export default function Dashboard() {
         return (scopedChildren || []).filter(c => !c.isDeleted);
     }, [isMaster, rawChildren, scopedChildren]);
 
-    // 🌟 فحص صلاحية الأسرة للخادم العادي
+    // فحص صلاحية الأسرة للخادم العادي
     useEffect(() => {
         const verifyServantAccess = async () => {
             try {
@@ -276,7 +257,7 @@ export default function Dashboard() {
                 });
 
                 if (!isOsraStillExists) {
-                    alert("⚠️ جالك قرار إزالة! تم إغلاق أسرتك أو إزالتك من النظام المركزي بواسطة الإدارة. جاري مسح بياناتك وتسجيل الخروج فوراً.");
+                    alert(" جالك قرار إزالة! تم إغلاق أسرتك أو إزالتك من النظام المركزي بواسطة الإدارة. جاري مسح بياناتك وتسجيل الخروج فوراً.");
 
                     db.children.clear();
                     db.attendance.clear();
@@ -314,33 +295,40 @@ export default function Dashboard() {
     const dynamicTitle = (activeClassInfo?.isKnown ? activeClassInfo.osraName : null) || currentServantObj.stageName || currentServantObj.serviceName || currentServantObj.osraName || currentServantObj.role || appSettings.khedmaName || 'الخدمة';
 
     return (
-        <div className="min-h-screen bg-slate-50 font-sans pb-20" dir="rtl">
-            <header className="bg-slate-900 text-white p-4 sticky top-0 z-50 shadow-lg rounded-b-[2.5rem]">
-                <div className="max-w-4xl mx-auto flex items-center justify-between">
-                    <div className="flex items-center gap-3">
+        <div className="min-h-screen coptic-cream-surface font-sans pb-20 overflow-x-hidden" dir="rtl">
+            <header
+                className="text-white p-4 sticky top-0 z-50 shadow-lg rounded-b-[2rem] sm:rounded-b-[2.5rem] border-b border-amber-400/35"
+                style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 72%, #8C621E 100%)' }}
+            >
+                <div className="max-w-4xl mx-auto flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
                         {currentView === 'menu' ? (
-                            <Link to="/" aria-label="العودة للرئيسية" className="w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center hover:bg-slate-700 transition-all shrink-0">
+                            <Link to="/" aria-label="العودة للرئيسية" className="w-10 h-10 bg-white/15 border border-white/20 rounded-full flex items-center justify-center hover:bg-white/25 transition-all shrink-0">
                                 <ArrowRight size={20} />
                             </Link>
                         ) : (
-                            <button onClick={() => setCurrentView('menu')} aria-label="الرجوع للقائمة" className="w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center hover:bg-slate-700 transition-all shrink-0">
+                            <button onClick={() => setCurrentView('menu')} aria-label="الرجوع للقائمة" className="w-10 h-10 bg-white/15 border border-white/20 rounded-full flex items-center justify-center hover:bg-white/25 transition-all shrink-0">
                                 <ChevronRight size={24} />
                             </button>
                         )}
-                        <div className="flex items-center gap-3">
-                            {appSettings.osraLogo ? (
-                                <img src={appSettings.osraLogo} width="40" height="40" loading="eager" fetchpriority="high" onError={handleImageError} className="w-10 h-10 rounded-full object-contain p-1 border-2 border-slate-700 bg-transparent" alt="لوجو الأسرة" />
-                            ) : (
-                                <DatabaseBackup className="text-indigo-400" size={24} />
-                            )}
-                            <div>
-                                <h1 className="text-sm font-black text-indigo-300">
+                        <div className="flex items-center gap-3 min-w-0">
+                            <img
+                                src={appSettings.osraLogo || '/editions/staff/logo.png?v=3'}
+                                width="40"
+                                height="40"
+                                loading="eager"
+                                onError={handleImageError}
+                                className="w-10 h-10 rounded-full object-contain p-0.5 border-2 border-amber-300/70 bg-white shrink-0"
+                                alt="شعار الفصل"
+                            />
+                            <div className="min-w-0">
+                                <h1 className="text-sm sm:text-base font-black text-amber-100 truncate">
                                     {(currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE') ? 'لوحة الإدارة المركزية' : dynamicTitle}
                                 </h1>
-                                <p className="text-xs font-bold text-slate-300">
-                                    {(currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE') ? (activeClassKey ? `${activeClassInfo?.osraName || activeClassKey} (${scopedChildren.length} مخدوم)` : `كل الفصول (${scopedChildren.length} مخدوم)`) : currentView === 'menu' ? 'غرفة الإدارة' :
+                                <p className="text-xs font-bold text-indigo-100/90 truncate">
+                                    {(currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE') ? (activeClassKey ? `${activeClassInfo?.osraName || activeClassKey} (${scopedChildren.length} مخدوم)` : `كل الفصول (${scopedChildren.length} مخدوم)`) : currentView === 'menu' ? 'إدارة الفصل والبيانات' :
                                         currentView === 'stats' ? 'الإحصائيات والداتا' :
-                                            currentView === 'kids' ? 'مرايا المخدومين' : 'إخوة الرب'}
+                                            currentView === 'kids' ? 'مرايا المخدومين' : 'إدارة الخدمة'}
                                 </p>
                             </div>
                         </div>
@@ -350,20 +338,18 @@ export default function Dashboard() {
 
             <main className="p-4 max-w-4xl mx-auto mt-4">
                 {(currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE' || currentSyncKey === 'STAGE_ADMIN') && allOsras.length > 0 && (
-                    <div className="bg-white p-4 rounded-2xl shadow-sm border border-indigo-100 mb-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-                        <div className="flex items-center gap-2 text-xs font-black text-slate-700">
-                            <Users className="text-indigo-600 w-4 h-4 shrink-0" />
+                    <div className="coptic-card p-4 rounded-2xl mb-4 flex flex-col sm:flex-row items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 text-xs font-black text-[#1B2A59]">
+                            <Users className="text-[#C8942E] w-4 h-4 shrink-0" />
                             <span>تحديد الفصل / الأسرة:</span>
-                            {activeClassKey && (
-                                <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-md text-[10px] font-bold">
-                                    ({scopedChildren.length} مخدوم)
-                                </span>
-                            )}
+                            <span className="bg-[#FAF3E3] text-[#1B2A59] border border-[#DFC48F] px-2.5 py-0.5 rounded-lg text-[11px] font-black tabular-nums">
+                                {scopedChildren.length} مخدوم نشط
+                            </span>
                         </div>
                         <select
                             value={selectedAdminClass || ''}
                             onChange={(e) => handleAdminClassChange(e.target.value)}
-                            className="w-full sm:w-auto px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-indigo-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-full sm:w-auto px-4 py-2.5 coptic-cream-input rounded-xl text-xs font-black"
                         >
                             <option value="">جميع الفصول (عام)</option>
                             {allOsras.map((osra) => (
@@ -376,7 +362,7 @@ export default function Dashboard() {
                 )}
 
                 {currentView === 'menu' && (
-                    <div className="animate-in fade-in zoom-in-95 duration-300">
+                    <div className="animate-card-enter">
                         <SmartAlertsCard
                             isMaster={isMaster}
                             allOsras={allOsras}
@@ -384,42 +370,42 @@ export default function Dashboard() {
                         />
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            <button onClick={() => setCurrentView('stats')} className="bg-white p-6 rounded-[2.5rem] shadow-sm border-2 border-indigo-50 hover:border-indigo-200 transition-all flex flex-col items-center text-center group">
-                                <div className="w-16 h-16 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mb-3 group-hover:scale-110 transition-transform"><BarChart3 size={32} /></div>
-                                <h2 className="text-xl font-black text-slate-800">الإحصائيات والداتا</h2>
-                                <p className="text-xs font-bold text-slate-500 mt-1">سحب شيت الإكسيل، وتصفير العدادات</p>
+                            <button onClick={() => setCurrentView('stats')} className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group cursor-pointer">
+                                <div className="w-16 h-16 bg-[#1B2A59] text-[#F7E8C1] rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md"><BarChart3 size={30} /></div>
+                                <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">الإحصائيات والداتا</h2>
+                                <p className="text-xs font-bold text-[#6E5329] mt-1">التقارير، كشوفات الإكسيل، ومؤشرات الحضور</p>
                             </button>
 
                             {isMaster && (
                                 <>
-                                    <Link to="/admin/servants-followup" className="bg-white p-6 rounded-[2.5rem] shadow-sm border-2 border-emerald-50 hover:border-emerald-200 transition-all flex flex-col items-center text-center group">
-                                        <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mb-3 group-hover:scale-110 transition-transform"><ClipboardList size={32} /></div>
-                                        <h2 className="text-xl font-black text-slate-800">متابعة وتقييم الخدام</h2>
-                                        <p className="text-xs font-bold text-slate-500 mt-1">حضور، تحضير، قداسات، وافتقاد</p>
+                                    <Link to="/admin/servants-followup" className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group">
+                                        <div className="w-16 h-16 bg-emerald-700 text-white rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md"><ClipboardList size={30} /></div>
+                                        <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">متابعة وتقييم الخدام</h2>
+                                        <p className="text-xs font-bold text-[#6E5329] mt-1">حضور، تحضير، قداسات، وافتقاد</p>
                                     </Link>
-                                    
-                                    <Link to="/admin/servants-report" className="bg-white p-6 rounded-[2.5rem] shadow-sm border-2 border-amber-50 hover:border-amber-200 transition-all flex flex-col items-center text-center group">
-                                        <div className="w-16 h-16 bg-amber-100 text-amber-600 rounded-full flex items-center justify-center mb-3 group-hover:scale-110 transition-transform"><Printer size={32} /></div>
-                                        <h2 className="text-xl font-black text-slate-800">التقرير الشهري للخدام</h2>
-                                        <p className="text-xs font-bold text-slate-500 mt-1">تجميع وطباعة التقرير الشامل</p>
+
+                                    <Link to="/admin/servants-report" className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group">
+                                        <div className="w-16 h-16 bg-[#C8942E] text-white rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md"><Printer size={30} /></div>
+                                        <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">التقرير الشهري للخدام</h2>
+                                        <p className="text-xs font-bold text-[#6E5329] mt-1">تجميع وطباعة التقرير الشامل</p>
                                     </Link>
                                 </>
                             )}
 
-                            <button onClick={() => setCurrentView('kids')} className="bg-white p-6 rounded-[2.5rem] shadow-sm border-2 border-blue-50 hover:border-blue-200 transition-all flex flex-col items-center text-center group">
-                                <div className="w-16 h-16 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center mb-3 group-hover:scale-110 transition-transform"><Users size={32} /></div>
-                                <h2 className="text-xl font-black text-slate-800">مرايا المخدومين</h2>
-                                <p className="text-xs font-bold text-slate-500 mt-1">إضافة مخدومين، وتعديل كل البيانات الشاملة</p>
+                            <button onClick={() => setCurrentView('kids')} className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group cursor-pointer">
+                                <div className="w-16 h-16 bg-[#0284C7] text-white rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md"><Users size={30} /></div>
+                                <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">مرايا المخدومين</h2>
+                                <p className="text-xs font-bold text-[#6E5329] mt-1">إضافة مخدومين، وتعديل البيانات الشاملة</p>
                             </button>
                         </div>
 
-                        <div className="mt-10 text-center">
-                            <Link to="/admin" className="text-[10px] text-slate-400 hover:text-slate-600 font-bold underline flex items-center justify-center gap-1 mx-auto">
-                                <ShieldAlert size={12} /> الانتقال للوحة الإدارة المركزية (Super Admin)
+                        <div className="mt-8 text-center">
+                            <Link to="/admin" className="text-xs text-[#6E5329] hover:text-[#1B2A59] font-black underline flex items-center justify-center gap-1.5 mx-auto">
+                                <ShieldAlert size={14} className="text-[#C8942E]" /> الانتقال لإعدادات الهيكل والخدام (Super Admin)
                             </Link>
                         </div>
 
-                        <button onClick={handleLogout} className="mt-6 w-full bg-slate-200 text-slate-600 py-3 rounded-xl font-black text-sm hover:bg-red-50 hover:text-red-600 transition-all flex justify-center items-center gap-2 shadow-sm">
+                        <button onClick={handleLogout} className="mt-5 w-full bg-rose-50 text-rose-700 border border-rose-200 py-3.5 rounded-2xl font-black text-sm hover:bg-rose-600 hover:text-white transition-all flex justify-center items-center gap-2 shadow-sm cursor-pointer">
                             <LogOut size={18} /> تسجيل الخروج من الحساب
                         </button>
                     </div>
@@ -433,13 +419,11 @@ export default function Dashboard() {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════
-// 1️⃣ الإحصائيات (Advanced Analytics Dashboard)
+// 1 الإحصائيات (Advanced Analytics Dashboard)
 // ══════════════════════════════════════════════════════════════════════════════════════
 function StatsView({ childrenData, appSettings, activeClassKey }) {
     const { triggerAutoSync } = useAutoSync();
     const [isExporting, setIsExporting] = useState(false);
-    const [isRepairingImages, setIsRepairingImages] = useState(false);
-    const [repairProgress, setRepairProgress] = useState({ current: 0, total: 0, repairedCount: 0 });
 
     const total = childrenData.length;
     const boys = childrenData.filter(c => c.gender !== 'بنت').length;
@@ -537,26 +521,36 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
 
     const sortedVisitDates = Object.keys(visitationsByDate).sort((a, b) => new Date(b) - new Date(a));
 
-    // ─── 📥 3. الشيت الإكسيل الذكي (مع المصدر الوحيد للحقيقة للفصل والخدمة وحماية الصور) ───
+    // الشيت الإكسيل الموحد (قراءة فقط، بدون أي تعديل على Dexie، مع عمود اسم الفصل الدقيق وRTL)
     const handleExport = async (filterType) => {
         if (isExporting) return;
 
-        let dataToExport = childrenData;
-        let fileName = "أرشيف_الخدمة_الشامل";
-        let sheetName = "التقرير الشامل";
+        const allConfigured = getAllConfiguredOsras(appSettings);
+        const validKeySet = new Set(allConfigured.map(o => String(o.syncKey).trim()).filter(Boolean));
+        let dataToExport = (childrenData || []).filter(c => {
+            if (!c || c.isDeleted || c.deleted || c.mergedInto || c.mergedIntoCode) return false;
+            if (!String(c.name || '').trim()) return false;
+            const sk = String(c.syncKey || '').trim();
+            if (!sk || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(sk)) return false;
+            if (validKeySet.size > 0 && !validKeySet.has(sk)) return false;
+            return true;
+        });
+
+        let fileName = "كشف_المخدومين_النشطين";
+        let sheetName = "كشف المخدومين النشطين";
 
         if (filterType === 'boys') {
-            dataToExport = childrenData.filter(c => c.gender !== 'بنت');
-            fileName = "أرشيف_الخدمة_ولاد";
-            sheetName = "تقرير الولاد";
+            dataToExport = dataToExport.filter(c => c.gender !== 'بنت');
+            fileName = "كشف_المخدومين_اولاد";
+            sheetName = "كشف الأولاد";
         } else if (filterType === 'girls') {
-            dataToExport = childrenData.filter(c => c.gender === 'بنت');
-            fileName = "أرشيف_الخدمة_بنات";
-            sheetName = "تقرير البنات";
+            dataToExport = dataToExport.filter(c => c.gender === 'بنت');
+            fileName = "كشف_المخدومين_بنات";
+            sheetName = "كشف البنات";
         }
 
         if (dataToExport.length === 0) {
-            alert("لا يوجد مخدومين في هذه الفئة لتصديرهم! 🤷‍♂️");
+            alert("لا يوجد مخدومين نشطين في هذه الفئة لتصديرهم.");
             return;
         }
 
@@ -564,71 +558,64 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
         try {
             const rawExcelData = await Promise.all(dataToExport.map(async (c) => {
                 const calculatedAge = calculateExactAge(c.birthDate);
-
-                // 🔍 المصدر الوحيد للحقيقة لاسم الفصل والخدمة بناءً على c.syncKey
                 const classInfo = resolveChildClassInfo(c.syncKey, appSettings);
+                const primaryPhone = c.childPhone || c.motherPhone || c.fatherPhone || c.phone || '';
+                const fullAddress = [c.address, c.detailedAddress].filter(Boolean).join(' - ');
 
                 const strId = String(c.id).trim();
-                const childRecords = attendanceData.filter(a => String(a.childId).trim() === strId && !a.isDeleted && a.status !== 'absent');
-                
-                const serviceDates = new Set(childRecords.filter(a => String(a.type || 'service').trim().toLowerCase() === 'service').map(a => a.date));
-                const liturgyDates = new Set(childRecords.filter(a => String(a.type || '').trim().toLowerCase() === 'liturgy').map(a => a.date));
-                const tasbehaDates = new Set(childRecords.filter(a => String(a.type || '').trim().toLowerCase() === 'tasbeha').map(a => a.date));
+                const childRecords = attendanceData.filter(a => {
+                    if (!a || String(a.childId).trim() !== strId || a.isDeleted || a.deleted) return false;
+                    const st = String(a.status || '').toLowerCase();
+                    return st !== 'absent' && st !== 'excused' && st !== 'unmarked' && a.present !== false && a.attended !== false;
+                });
 
-                const totalService = serviceDates.size;
-                const totalLiturgy = liturgyDates.size;
-                const totalTasbeha = tasbehaDates.size;
+                const serviceSessions = new Set(childRecords.filter(a => String(a.type || 'service').toLowerCase() === 'service').map(a => `${a.date}_${a.sessionId || a.sessionKey || a.type}`));
+                const liturgySessions = new Set(childRecords.filter(a => String(a.type || '').toLowerCase() === 'liturgy').map(a => `${a.date}_${a.sessionId || a.sessionKey || a.type}`));
+                const tasbehaSessions = new Set(childRecords.filter(a => String(a.type || '').toLowerCase() === 'tasbeha').map(a => `${a.date}_${a.sessionId || a.sessionKey || a.type}`));
 
                 let safeProfilePic = "لا توجد صورة";
                 if (isValidProfilePic(c.profilePic)) {
-                    const processed = await ensureExcelSafeImage(c.profilePic, { id: c.id, table: 'children' });
-                    safeProfilePic = isValidProfilePic(processed) ? processed : c.profilePic;
+                    const formatted = await ensureExcelSafeImage(c.profilePic);
+                    safeProfilePic = formatted || "لا توجد صورة";
                 }
 
                 return {
-                    "م": c.id,
-                    "كود المخدوم": c.id || "لم يتم إنشاء كود",
-                    "الاسم": c.name || 'بدون اسم',
-                    "كود الفصل": classInfo.syncKey || c.syncKey || "",
-                    "الخدمة التابع لها": classInfo.serviceName,
-                    "الأسرة التابع لها": classInfo.osraName,
-                    "النوع": c.gender || 'غير محدد',
-                    "رابط الصورة المرفوعة": safeProfilePic,
-                    "تاريخ الميلاد": c.birthDate || 'غير مسجل',
+                    "الكود": c.id || "",
+                    "الاسم بالكامل": c.name || "",
+                    "اسم الفصل": classInfo.osraName,
+                    "المرحلة/الخدمة": classInfo.serviceName,
+                    "رقم التليفون": primaryPhone,
+                    "العنوان": fullAddress,
+                    "تاريخ الميلاد": c.birthDate || "",
                     "العمر التقريبي": calculatedAge,
-                    "تليفون الأم": c.motherPhone || 'لا يوجد',
-                    "تليفون الأب": c.fatherPhone || 'لا يوجد',
-                    "تليفون المخدوم": c.childPhone || 'لا يوجد',
-                    "الواتساب للتواصل": c.whatsappTarget === 'father' ? 'الأب' : c.whatsappTarget === 'child' ? 'المخدوم' : 'الأم',
-                    "المنطقة السكنية": c.address || 'غير محدد',
-                    "العنوان التفصيلي": c.detailedAddress || 'غير مسجل',
-                    "إجمالي حضور الخدمة": totalService,
-                    "إجمالي حضور القداس": totalLiturgy,
-                    "إجمالي حضور التسبحة": totalTasbeha,
-                    "المواظبة المتتالية الحالية": c.streak || 0,
-                    "آخر حضور قداس": c.last_liturgy || 'لم يحضر',
-                    "آخر حضور خدمة": c.last_service || 'لم يحضر',
-                    "آخر حضور تسبحة": c.last_tasbeha || 'لم يحضر',
-                    "آخر تاريخ افتقاد": c.last_visited || 'لم يُفتقد',
-                    "أب الاعتراف": c.fatherConfessor || 'غير مسجل',
-                    "الرتبة الشماسية": c.gender === 'ولد' ? (c.isOrdained ? c.ordinationRank || 'شماس' : 'غير مرسوم') : 'غير مطبق',
-                    "ملاحظات إضافية": c.specialNotes || 'لا يوجد',
-                    "بيانات الـ QR": c.id ? `KHD:${c.id}` : "غير متوفر"
+                    "النوع": c.gender || "",
+                    "كود الفصل": classInfo.syncKey || c.syncKey || "",
+                    "تليفون الأم": c.motherPhone || "",
+                    "تليفون الأب": c.fatherPhone || "",
+                    "تليفون المخدوم": c.childPhone || "",
+                    "حضور الخدمة": serviceSessions.size,
+                    "حضور القداس": liturgySessions.size,
+                    "حضور التسبحة": tasbehaSessions.size,
+                    "أب الاعتراف": c.fatherConfessor || "",
+                    "الرتبة الشماسية": c.gender === 'ولد' ? (c.isOrdained ? c.ordinationRank || 'شماس' : 'غير مرسوم') : '',
+                    "ملاحظات هامة": c.specialNotes || "",
+                    "رابط الصورة المرفوعة": safeProfilePic,
+                    "بيانات الـ QR": c.id ? `KHD:${c.id}` : ""
                 };
             }));
 
-            const dataForExcel = rawExcelData.map(row => sanitizeExcelRow(row, "رابط الصورة المرفوعة"));
+            const dataForExcel = rawExcelData.map(row => sanitizeExcelRow(row));
             const worksheet = XLSX.utils.json_to_sheet(dataForExcel);
-
-            const wscols = [
-                { wch: 15 }, { wch: 15 }, { wch: 28 }, { wch: 18 }, { wch: 22 }, { wch: 22 }, { wch: 10 }, { wch: 40 },
-                { wch: 15 }, { wch: 12 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 18 }, { wch: 20 }, { wch: 35 },
-                { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 22 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 },
-                { wch: 20 }, { wch: 20 }, { wch: 40 }, { wch: 20 }
+            worksheet['!views'] = [{ rightToLeft: true }];
+            worksheet['!cols'] = [
+                { wch: 15 }, { wch: 30 }, { wch: 24 }, { wch: 28 }, { wch: 16 }, { wch: 36 },
+                { wch: 15 }, { wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 15 }, { wch: 15 },
+                { wch: 15 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 20 }, { wch: 18 },
+                { wch: 32 }, { wch: 42 }, { wch: 20 }
             ];
-            worksheet['!cols'] = wscols;
 
             const workbook = XLSX.utils.book_new();
+            workbook.Workbook = { Views: [{ RTL: true }] };
             XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
             XLSX.writeFile(workbook, `${fileName}_${today}.xlsx`);
         } catch (err) {
@@ -636,27 +623,6 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
             alert("حدث خطأ أثناء استخراج البيانات!");
         } finally {
             setIsExporting(false);
-        }
-    };
-
-    const handleRepairImages = async () => {
-        if (isRepairingImages) return;
-        if (!window.confirm("هل تريد فحص وإصلاح جميع صور المخدومين والخدام وتحويلها إلى نسبة مربعة 1:1 مركزة على الوجه تماماً دون أي مط أو تشويه؟")) {
-            return;
-        }
-        setIsRepairingImages(true);
-        setRepairProgress({ current: 0, total: 0, repairedCount: 0 });
-        try {
-            const result = await repairAllExistingImages((p) => {
-                setRepairProgress(p);
-            });
-            triggerAutoSync();
-            alert(`تم الانتهاء بنجاح! تم فحص ${result.total} صورة وضبط ${result.repairedCount} صورة إلى نسبة 1:1 مربعة تماماً.`);
-        } catch (err) {
-            console.error("خطأ في إصلاح الصور:", err);
-            alert("حدث خطأ أثناء إصلاح بعض الصور.");
-        } finally {
-            setIsRepairingImages(false);
         }
     };
 
@@ -684,7 +650,7 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                     }));
                     await Promise.all(updates);
                     triggerAutoSync();
-                    alert(`تم تصفير العدادات بنجاح لفصل ${className}! 🚀`);
+                    alert(`تم تصفير العدادات بنجاح لفصل ${className}! `);
                 } catch (error) {
                     console.error(error);
                     alert("عطل في قاعدة البيانات: " + error.message);
@@ -716,7 +682,7 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                     await Promise.all(attUpdates);
                     
                     triggerAutoSync();
-                    alert(`تم تنظيف قاعدة بيانات ${className} بالكامل! الأرض فاضية. 🧹`);
+                    alert(`تم تنظيف قاعدة بيانات ${className} بالكامل! الأرض فاضية. `);
                 } catch (error) {
                     console.error(error);
                     alert("عطل في قاعدة البيانات: " + error.message);
@@ -732,12 +698,13 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
     return (
         <div className="animate-in slide-in-from-right-8 duration-300 space-y-6">
             <div className="grid grid-cols-2 gap-4">
-                <div className="bg-white p-5 rounded-3xl shadow-sm border border-slate-100 flex flex-col items-center col-span-2">
-                    <Users className="text-indigo-50 mb-1 w-8 h-8" />
+                <div className="coptic-card p-5 rounded-3xl flex flex-col items-center col-span-2">
+                    <Users className="text-[#C8942E] mb-1 w-8 h-8" />
                     <h3 className="text-slate-500 font-black text-xs">إجمالي المخدومين المقيدين</h3>
                     <p className="text-3xl font-black text-slate-800">{total}</p>
-                    <div className="flex gap-4 mt-2 text-[10px] font-bold text-slate-600 bg-slate-50 px-4 py-1.5 rounded-full">
-                        <span>👦 {boys} ولاد</span><span>👧 {girls} بنات</span>
+                    <div className="flex gap-4 mt-2 text-[11px] font-bold text-slate-600 bg-slate-50 px-4 py-1.5 rounded-full">
+                        <span className="inline-flex items-center gap-1"><User size={12} className="text-[#1B2A59]" /> {boys} ولاد</span>
+                        <span className="inline-flex items-center gap-1"><User size={12} className="text-pink-500" /> {girls} بنات</span>
                     </div>
                 </div>
             </div>
@@ -752,7 +719,7 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                 <div className="space-y-5">
                     {attendanceStats.map((stat, i) => {
                         const prevStat = i > 0 ? attendanceStats[i - 1] : null;
-                        const serviceTrend = prevStat ? (stat.service >= prevStat.service ? '📈' : '📉') : '📊';
+                        const trendUp = prevStat ? stat.service >= prevStat.service : null;
 
                         return (
                             <div key={stat.date} className="space-y-2">
@@ -766,7 +733,8 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                                         <div className="bg-indigo-500 h-full rounded-full transition-all duration-1000" style={{ width: `${calcPercent(stat.service)}%` }}></div>
                                     </div>
                                     <div className="w-12 text-[10px] font-black text-slate-700 text-left flex items-center justify-end gap-1">
-                                        {stat.service} {serviceTrend}
+                                        <span>{stat.service}</span>
+                                        {trendUp === true ? <TrendingUp size={12} className="text-emerald-500" /> : trendUp === false ? <TrendingDown size={12} className="text-rose-500" /> : <BarChart3 size={12} className="text-slate-400" />}
                                     </div>
                                 </div>
 
@@ -808,8 +776,8 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                         sortedVisitDates.map(date => (
                             <div key={date} className="relative pl-4 border-r-2 border-emerald-200">
                                 <div className="absolute w-3 h-3 bg-emerald-500 rounded-full -right-1.75 top-1 border-2 border-white shadow-sm"></div>
-                                <h3 className="text-[11px] font-black text-emerald-800 mb-1 flex items-center gap-2">
-                                    📅 {date} <span className="bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-md text-[9px]">({visitationsByDate[date].length} مخدومين)</span>
+                                <h3 className="text-[11px] font-black text-emerald-800 mb-1 flex items-center gap-1.5">
+                                    <Calendar size={12} className="text-emerald-600" /> {date} <span className="bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-md text-[9px]">({visitationsByDate[date].length} مخدومين)</span>
                                 </h3>
                                 <p className="text-[10px] font-bold text-slate-500 leading-6">
                                     {visitationsByDate[date].join('، ')}
@@ -831,24 +799,13 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
                     </button>
 
                     <div className="flex gap-3">
-                        <button onClick={() => handleExport('boys')} disabled={isExporting} className="flex-1 bg-blue-500 text-white py-3 rounded-xl font-black text-xs hover:bg-blue-600 active:scale-95 transition-all shadow-md flex items-center justify-center gap-1.5 disabled:opacity-60">
-                            👦 كشف الولاد
+                        <button onClick={() => handleExport('boys')} disabled={isExporting} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-black text-xs hover:bg-blue-700 active:scale-95 transition-all shadow-md flex items-center justify-center gap-1.5 disabled:opacity-60">
+                            <Users size={15} /> كشف الولاد
                         </button>
-                        <button onClick={() => handleExport('girls')} disabled={isExporting} className="flex-1 bg-pink-500 text-white py-3 rounded-xl font-black text-xs hover:bg-pink-600 active:scale-95 transition-all shadow-md flex items-center justify-center gap-1.5 disabled:opacity-60">
-                            👧 كشف البنات
+                        <button onClick={() => handleExport('girls')} disabled={isExporting} className="flex-1 bg-pink-600 text-white py-3 rounded-xl font-black text-xs hover:bg-pink-700 active:scale-95 transition-all shadow-md flex items-center justify-center gap-1.5 disabled:opacity-60">
+                            <Users size={15} /> كشف البنات
                         </button>
                     </div>
-
-                    <button onClick={handleRepairImages} disabled={isRepairingImages} className="w-full mt-2 bg-amber-500 hover:bg-amber-600 text-white py-3.5 rounded-xl font-black text-sm active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-60">
-                        {isRepairingImages ? (
-                            <>
-                                <Loader2 className="animate-spin" size={18} />
-                                <span>جاري إصلاح الصور: {repairProgress.current} / {repairProgress.total}</span>
-                            </>
-                        ) : (
-                            <span>🛠️ إصلاح وضبط جميع الصور الحالية (1:1)</span>
-                        )}
-                    </button>
                 </div>
             </div>
 
@@ -895,14 +852,14 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
     });
 
     const getDisplayPhone = (c) => {
-        if (c.whatsappTarget === 'child' && c.childPhone) return `📱 ${c.childPhone}`;
-        if (c.whatsappTarget === 'father' && c.fatherPhone) return `👨 ${c.fatherPhone}`;
-        if (c.whatsappTarget === 'mother' && c.motherPhone) return `👩 ${c.motherPhone}`;
+        if (c.whatsappTarget === 'child' && c.childPhone) return ` ${c.childPhone}`;
+        if (c.whatsappTarget === 'father' && c.fatherPhone) return ` ${c.fatherPhone}`;
+        if (c.whatsappTarget === 'mother' && c.motherPhone) return ` ${c.motherPhone}`;
         
-        if (c.childPhone) return `📱 ${c.childPhone}`;
-        if (c.fatherPhone) return `👨 ${c.fatherPhone}`;
-        if (c.motherPhone) return `👩 ${c.motherPhone}`;
-        if (c.phone) return `📞 ${c.phone}`;
+        if (c.childPhone) return ` ${c.childPhone}`;
+        if (c.fatherPhone) return ` ${c.fatherPhone}`;
+        if (c.motherPhone) return ` ${c.motherPhone}`;
+        if (c.phone) return ` ${c.phone}`;
         return 'لا يوجد تليفون';
     };
 
@@ -914,11 +871,11 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                 const imageResult = await uploadImageToCloudinary(file, 'image');
                 if (imageResult) {
                     setFormChild(prev => ({ ...prev, profilePic: imageResult, photoExplicitlyRemoved: false }));
-                    alert(navigator.onLine && imageResult.startsWith('http') ? "✅ تم رفع الصورة بنجاح!" : "✅ تم حفظ الصورة بنجاح (وضع أوفلاين)!");
+                    alert(navigator.onLine && imageResult.startsWith('http') ? " تم رفع الصورة بنجاح!" : " تم حفظ الصورة بنجاح (وضع أوفلاين)!");
                 }
             } catch (err) {
                 console.error("Image upload error:", err);
-                alert("❌ فشل معالجة الصورة، حاول مرة تانية.");
+                alert(" فشل معالجة الصورة، حاول مرة تانية.");
             } finally {
                 setIsCompressingImage(false);
             }
@@ -990,7 +947,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
         }
         setFormChild(emptyChild);
         triggerAutoSync();
-        alert("تم الحفظ والمزامنة بنجاح! ✅");
+        alert("تم الحفظ والمزامنة بنجاح! ");
     };
 
     const handleDelete = async (id) => {
@@ -1001,7 +958,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
             await softDeleteChildWithSync(id, modifier);
             triggerAutoSync();
         } catch (error) {
-            console.error("❌ [handleDelete] Error during deletion:", error);
+            console.error(" [handleDelete] Error during deletion:", error);
             triggerAutoSync();
         }
     };
@@ -1180,7 +1137,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                 </div>
 
                 <div className="flex gap-2 justify-center">
-                    {[{ id: "all", label: "الكل 🌟" }, { id: "boys", label: "ولاد 👦" }, { id: "girls", label: "بنات 👧" }].map(f => (
+                    {[{ id: "all", label: "الكل " }, { id: "boys", label: "ولاد " }, { id: "girls", label: "بنات " }].map(f => (
                         <button key={f.id} onClick={() => setGenderFilter(f.id)} className={`flex-1 px-4 py-2.5 rounded-xl text-xs font-black transition-all ${genderFilter === f.id ? "bg-indigo-600 text-white shadow-md" : "bg-white text-slate-500 border border-slate-100"}`}>{f.label}</button>
                     ))}
                 </div>
@@ -1196,8 +1153,8 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                             <div key={child.id} className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex flex-col gap-3">
                                 <div className="flex justify-between items-start">
                                     <div className="flex items-center gap-3">
-                                        <div className="relative w-12 h-12 bg-slate-100 rounded-full flex items-center justify-center text-xl overflow-hidden shadow-inner">
-                                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} width="48" height="48" loading="lazy" onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : (child.gender === 'بنت' ? '👧' : '👦')}
+                                        <div className="relative w-12 h-12 bg-slate-100 rounded-full flex items-center justify-center overflow-hidden shadow-inner">
+                                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} width="48" height="48" loading="lazy" onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : <User size={22} className={child.gender === 'بنت' ? 'text-pink-500' : 'text-[#1B2A59]'} />}
                                         </div>
                                         <div>
                                             <div className="flex items-center gap-2 flex-wrap">

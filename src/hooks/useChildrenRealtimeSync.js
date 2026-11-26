@@ -2,24 +2,21 @@ import { useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { db } from '../db/database';
 import { firestore } from '../db/firebase';
-import { collection, collectionGroup, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
+import { collection, collectionGroup, onSnapshot, doc } from 'firebase/firestore';
 import { decryptData } from '../encryption';
 import { ensureCleanChildId, isCleanChildId } from '../utils/idGenerator';
 import {
-    buildStrictDuplicateKey,
-    areStrictDuplicateChildren,
     parseTimestampMs,
     getAllConfiguredOsras
 } from '../utils/nameUtils';
 import { resolveProtectedProfilePic } from '../utils/imageUtils';
 import {
-    deduplicateCloudChildrenForClass,
     mergeChildRecordsPreservingPhoto,
-    buildCloudChildDocument
+    isSystemOrAccidentalDelete
 } from '../db/sync';
 
 /**
- * 🔄 useChildrenRealtimeSync — Global Real-time Firestore Listener
+ * useChildrenRealtimeSync — Global Real-time Firestore Listener
  *
  * Guarantees:
  * 1. Protects `profilePic` on every merge (`resolveProtectedProfilePic`): never lets an empty photo wipe a valid photo unless `photoExplicitlyRemoved === true`.
@@ -110,16 +107,10 @@ export function useChildrenRealtimeSync() {
                     });
                 }
 
-                // 2. Strict Deduplication (ONLY exact ID or same syncKey + 4-part name + non-empty phone)
-                let canonicalDocs = rawChildrenList;
-                const classToDeduplicate = effectiveClassKey || (rawChildrenList[0]?.syncKey);
-                if (classToDeduplicate && targetClassKey) {
-                    const dedupResult = await deduplicateCloudChildrenForClass(classToDeduplicate, rawChildrenList);
-                    canonicalDocs = dedupResult.canonicalChildren;
-                }
+                // 2. Real-time safety: NEVER purge, deduplicate or drop children inside snapshot updates.
+                const canonicalDocs = rawChildrenList;
 
                 const cloudDocIds = new Set();
-                const cloudStrictKeyMap = new Map(); // strictDuplicateKey -> canonicalDocId
                 const canonicalById = new Map();
 
                 for (const child of canonicalDocs) {
@@ -127,13 +118,6 @@ export function useChildrenRealtimeSync() {
                     cloudDocIds.add(childId);
                     if (child._rawId) cloudDocIds.add(String(child._rawId));
                     canonicalById.set(childId, child);
-
-                    if (!child.isDeleted) {
-                        const strictKey = buildStrictDuplicateKey(child, child.syncKey || classToDeduplicate);
-                        if (strictKey) {
-                            cloudStrictKeyMap.set(strictKey, childId);
-                        }
-                    }
                 }
 
                 // 3. Process incremental changes
@@ -145,8 +129,13 @@ export function useChildrenRealtimeSync() {
                     const rawData = change.doc.data();
                     let data = rawData?.payload ? decryptData(rawData.payload) : rawData;
                     if (data && typeof data === 'object') {
-                        if (rawData?.isDeleted === true) data.isDeleted = true;
+                        if (rawData?.isDeleted === true || rawData?.deleted === true) {
+                            data.isDeleted = true;
+                            data.deleted = true;
+                        }
                         if (rawData?.movedTo) data.movedTo = rawData.movedTo;
+                        if (rawData?.mergedInto && !data.mergedInto) data.mergedInto = rawData.mergedInto;
+                        if (rawData?.mergedIntoCode && !data.mergedIntoCode) data.mergedIntoCode = rawData.mergedIntoCode;
                         if (rawData?.deletedAt && !data.deletedAt) data.deletedAt = rawData.deletedAt;
                         if (rawData?.deletedBy && !data.deletedBy) data.deletedBy = rawData.deletedBy;
                         if (rawData?.updatedAt && parseTimestampMs(rawData.updatedAt) > parseTimestampMs(data.updatedAt)) {
@@ -158,7 +147,6 @@ export function useChildrenRealtimeSync() {
                     const localChild = await db.children.get(cleanId);
 
                     if (change.type === 'removed') {
-                        // Only soft-delete if localChild belongs to this exact class and is not dirty
                         if (localChild && !localChild.isDirty) {
                             const localKey = String(localChild.syncKey || '');
                             if (!docParentKey || !localKey || localKey === docParentKey) {
@@ -166,6 +154,7 @@ export function useChildrenRealtimeSync() {
                                     ...localChild,
                                     id: cleanId,
                                     isDeleted: true,
+                                    deleted: true,
                                     deletedAt: localChild.deletedAt || now,
                                     deletedBy: localChild.deletedBy || 'حذف سحابي مباشر',
                                     isDirty: false
@@ -180,63 +169,30 @@ export function useChildrenRealtimeSync() {
 
                         const incomingSyncKey = String(docParentKey || data.syncKey || localChild?.syncKey || '');
 
-                        // Cross-class protection:
-                        // If localChild is currently in a DIFFERENT class, check timestamps and `movedTo` before allowing this class snapshot to touch it!
+                        // PRINT-SHOP FREEZE: NEVER silently migrate an active local child's syncKey from another class's tombstone!
                         if (localChild && localChild.syncKey && incomingSyncKey && String(localChild.syncKey) !== incomingSyncKey) {
                             const localTime = parseTimestampMs(localChild.updatedAt);
                             const incomingTime = parseTimestampMs(data.updatedAt);
 
-                            // If this incoming doc is a move-tombstone or deleted doc from an old class while localChild is active in another class, ignore it!
-                            if (data.isDeleted || data.movedTo) {
-                                if (data.movedTo && data.movedTo !== localChild.syncKey && incomingTime > localTime && !localChild.isDirty) {
-                                    // Child was moved to `data.movedTo`
-                                    toPut.push({
-                                        ...localChild,
-                                        syncKey: String(data.movedTo),
-                                        isDirty: false,
-                                        updatedAt: incomingTime
-                                    });
-                                }
+                            if (data.isDeleted || data.deleted || data.movedTo) {
+                                // Ignore tombstones from other classes so an active child is never silently moved or hidden
                                 continue;
                             }
 
-                            // Both are active in different classes: compare `updatedAt` deterministically!
                             if (localChild.isDirty || (!localChild.isDeleted && localTime > incomingTime)) {
-                                // Local class is newer! If online, tombstone this stale ghost copy in Firestore so it stops jumping!
-                                if (navigator.onLine && !localChild.isDirty && docParentKey) {
-                                    try {
-                                        const staleTombstone = {
-                                            ...data,
-                                            id: cleanId,
-                                            syncKey: docParentKey,
-                                            isDeleted: true,
-                                            movedTo: localChild.syncKey,
-                                            deletedAt: now,
-                                            deletedBy: 'منع تكرار الفصول التلقائي',
-                                            updatedAt: localTime
-                                        };
-                                        setDoc(
-                                            doc(firestore, 'Osras', docParentKey, 'children', cleanId),
-                                            buildCloudChildDocument(staleTombstone),
-                                            { merge: true }
-                                        ).catch(() => {});
-                                    } catch (_) {}
-                                }
                                 continue;
                             }
                         }
 
-                        // Handle incoming soft-deletion (`isDeleted: true`)
-                        if (data.isDeleted) {
-                            // If this is a `movedTo` tombstone pointing to another class, and localChild is in that target class, do not delete!
-                            if (data.movedTo && localChild && String(localChild.syncKey) === String(data.movedTo)) {
+                        // Handle incoming soft-deletion (`isDeleted: true` or `deleted: true`)
+                        if (data.isDeleted || data.deleted) {
+                            if (data.movedTo && localChild && String(localChild.syncKey) === String(data.movedTo) && !localChild.isDeleted) {
                                 continue;
                             }
 
-                            // Only allow local to remain active if Admin explicitly restored it more recently than deletedAt
                             const restoredAt = parseTimestampMs(localChild?.restoredAt);
                             const deletedAt = Math.max(parseTimestampMs(data.deletedAt), parseTimestampMs(data.updatedAt));
-                            if (localChild && localChild.isDirty && restoredAt > deletedAt) {
+                            if (localChild && (localChild.isDirty || restoredAt > deletedAt)) {
                                 continue;
                             }
 
@@ -247,23 +203,20 @@ export function useChildrenRealtimeSync() {
                                 id: cleanId,
                                 syncKey: incomingSyncKey,
                                 isDeleted: true,
+                                deleted: true,
                                 deletedAt: data.deletedAt || localChild?.deletedAt || now,
                                 deletedBy: data.deletedBy || localChild?.deletedBy || '',
                                 movedTo: data.movedTo || null,
+                                mergedInto: data.mergedInto || data.mergedIntoCode || localChild?.mergedInto || null,
+                                mergedIntoCode: data.mergedIntoCode || data.mergedInto || localChild?.mergedIntoCode || null,
                                 isDirty: false
                             });
                             continue;
                         }
 
                         // Incoming record is active (`!data.isDeleted`):
-                        // Check if this doc was rejected as a strict duplicate loser in the same class
-                        const strictKey = buildStrictDuplicateKey(data, incomingSyncKey);
-                        if (strictKey && cloudStrictKeyMap.has(strictKey) && cloudStrictKeyMap.get(strictKey) !== cleanId) {
-                            continue;
-                        }
-
                         // Preserve uncommitted offline changes on this device
-                        if (localChild && localChild.isDirty) {
+                        if (localChild && localChild.isDirty && !localChild.isDeleted) {
                             // Still protect photo if local photo is empty and cloud has one
                             if (!localChild.profilePic && data.profilePic && localChild.photoExplicitlyRemoved !== true) {
                                 await db.children.update(cleanId, {
@@ -273,8 +226,9 @@ export function useChildrenRealtimeSync() {
                             continue;
                         }
 
-                        // CRITICAL (Part 4.2): Never resurrect a locally deleted child unless explicitly restored on cloud (`restoredAt > localDeletedAt`)
-                        if (localChild && localChild.isDeleted) {
+                        // If localChild was marked deleted by an explicit human servant, only resurrect if restoredAt > localDeletedAt.
+                        // If localChild was marked deleted by an automatic system purge/archive, ALWAYS accept the active cloud record!
+                        if (localChild && localChild.isDeleted && !isSystemOrAccidentalDelete(localChild) && !localChild.archiveReason && !localChild.mergedInto) {
                             const cloudRestoredAt = parseTimestampMs(data.restoredAt);
                             const localDeletedAt = Math.max(parseTimestampMs(localChild.deletedAt), parseTimestampMs(localChild.updatedAt));
                             if (cloudRestoredAt <= localDeletedAt) {
@@ -296,53 +250,14 @@ export function useChildrenRealtimeSync() {
                             deletedAt: null,
                             deletedBy: null,
                             movedTo: null,
+                            archiveReason: null,
+                            mergedInto: null,
                             updatedAt: canonicalSource.updatedAt || now
                         });
                     }
                 }
 
-                // 4. Scoped reconciliation for this specific class
-                if (effectiveClassKey) {
-                    const localScopedChildren = await db.children.where('syncKey').equals(effectiveClassKey).toArray();
-                    for (const localChild of localScopedChildren) {
-                        if (localChild.isDeleted || localChild.isDirty) continue;
-                        const localIdStr = String(localChild.id);
-
-                        // a. Strict Duplicate Check (ONLY 4-part name + non-empty phone in same class)
-                        const strictLocalKey = buildStrictDuplicateKey(localChild, effectiveClassKey);
-                        if (strictLocalKey && cloudStrictKeyMap.has(strictLocalKey)) {
-                            const canonicalId = cloudStrictKeyMap.get(strictLocalKey);
-                            if (localIdStr !== canonicalId) {
-                                const canonicalCloud = canonicalById.get(canonicalId);
-                                if (canonicalCloud && areStrictDuplicateChildren(localChild, canonicalCloud, effectiveClassKey)) {
-                                    if (navigator.onLine) {
-                                        try {
-                                            deleteDoc(doc(firestore, 'Osras', effectiveClassKey, 'children', localIdStr)).catch(() => {});
-                                        } catch (_) {}
-                                    }
-                                    await db.children.delete(localChild.id);
-                                    continue;
-                                }
-                            }
-                        }
-
-                        // b. If local record is not in this class's cloud snapshot and is not a fresh offline creation:
-                        if (!cloudDocIds.has(localIdStr)) {
-                            const isFreshOffline = localChild.isDirty && !localChild.isDeleted && isCleanChildId(localChild.id);
-                            if (!isFreshOffline) {
-                                toSoftDeleteRecords.push({
-                                    ...localChild,
-                                    isDeleted: true,
-                                    deletedAt: now,
-                                    deletedBy: 'حذف سحابي سابق (تلقائي)',
-                                    isDirty: false
-                                });
-                            }
-                        }
-                    }
-                }
-
-                // 5. Apply soft-deletions and updates to local Dexie
+                // 4. Apply updates to local Dexie (NEVER auto-purge local records missing from a snapshot!)
                 if (toSoftDeleteRecords.length > 0) {
                     await db.children.bulkPut(toSoftDeleteRecords);
                 }
@@ -351,20 +266,20 @@ export function useChildrenRealtimeSync() {
                     await db.children.bulkPut(toPut);
                 }
             } catch (err) {
-                console.warn('⚠️ [RealtimeSync] Snapshot processing warning:', err);
+                console.warn(' [RealtimeSync] Snapshot processing warning:', err);
             }
         };
 
         const handleSnapshot = (snapshot, targetClassKey = null) => {
             snapshotQueueRef.current = snapshotQueueRef.current
                 .then(() => processSnapshotInternal(snapshot, targetClassKey))
-                .catch(err => console.warn('⚠️ [RealtimeSync] Queue error:', err));
+                .catch(err => console.warn(' [RealtimeSync] Queue error:', err));
         };
 
         /**
          * Process Firestore snapshot changes for attendance in real time
          */
-        const handleAttendanceSnapshot = async (snapshot, targetClassKey = null) => {
+        const processAttendanceSnapshotInternal = async (snapshot, targetClassKey = null) => {
             if (!snapshot) return;
             try {
                 const changes = snapshot.docChanges();
@@ -382,14 +297,15 @@ export function useChildrenRealtimeSync() {
                     const date = String(data.date);
                     const childId = String(data.childId);
                     const type = String(data.type);
+                    const sessionKey = String(data.sessionId || data.sessionKey || type);
 
                     const existingRecords = await db.attendance
                         .where('date')
                         .equals(date)
-                        .filter(a => String(a.childId) === childId && a.type === type)
+                        .filter(a => String(a.childId) === childId && String(a.sessionId || a.sessionKey || a.type) === sessionKey)
                         .toArray();
 
-                    if (change.type === 'removed' || data.isDeleted) {
+                    if (change.type === 'removed' || data.isDeleted || data.deleted) {
                         for (const rec of existingRecords) {
                             if (!rec.isDirty) {
                                 try { await db.attendance.delete(rec.id); } catch (_) {}
@@ -397,11 +313,18 @@ export function useChildrenRealtimeSync() {
                         }
                     } else if (change.type === 'added' || change.type === 'modified') {
                         const docParentKey = change.doc.ref?.parent?.parent?.id;
-                        const effectiveSyncKey = String(targetClassKey || docParentKey || data.syncKey || currentSyncKey || '');
+                        const effectiveSyncKey = String(targetClassKey || docParentKey || data.syncKey || '');
+                        if (!effectiveSyncKey || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(effectiveSyncKey)) continue;
+
+                        const { id: _foreignId, ...cleanAttData } = data;
                         const attPayload = {
-                            ...data,
-                            childId: data.childId,
+                            ...cleanAttData,
+                            childId,
+                            type,
+                            sessionId: sessionKey,
+                            sessionKey,
                             syncKey: effectiveSyncKey,
+                            status: data.status || 'present',
                             isDirty: false,
                             isDeleted: false,
                             updatedAt: data.updatedAt || now
@@ -409,26 +332,28 @@ export function useChildrenRealtimeSync() {
 
                         if (existingRecords.length > 0) {
                             const first = existingRecords[0];
-                            if (!first.isDirty) {
+                            const incomingTime = parseTimestampMs(attPayload.updatedAt);
+                            const localTime = parseTimestampMs(first.updatedAt);
+                            if (!first.isDirty && incomingTime >= localTime) {
                                 await db.attendance.put({ ...attPayload, id: first.id });
                             }
                             for (let i = 1; i < existingRecords.length; i++) {
                                 try { await db.attendance.delete(existingRecords[i].id); } catch (_) {}
                             }
                         } else {
-                            if (attPayload.id !== undefined) {
-                                const collision = await db.attendance.get(attPayload.id);
-                                if (collision && (String(collision.childId) !== childId || collision.date !== date || collision.type !== type)) {
-                                    delete attPayload.id;
-                                }
-                            }
-                            await db.attendance.put(attPayload);
+                            await db.attendance.add(attPayload);
                         }
                     }
                 }
             } catch (err) {
-                console.warn('⚠️ [RealtimeSync] Attendance snapshot error:', err);
+                console.warn('[RealtimeSync] Attendance snapshot error:', err);
             }
+        };
+
+        const handleAttendanceSnapshot = (snapshot, targetClassKey = null) => {
+            snapshotQueueRef.current = snapshotQueueRef.current
+                .then(() => processAttendanceSnapshotInternal(snapshot, targetClassKey))
+                .catch(err => console.warn('[RealtimeSync] Attendance queue error:', err));
         };
 
         try {
@@ -444,12 +369,12 @@ export function useChildrenRealtimeSync() {
                         unsubsRef.current.push(onSnapshot(
                             childRef,
                             snap => handleSnapshot(snap, classKey),
-                            err => console.warn(`⚠️ [RealtimeSync] Class ${classKey} error:`, err?.message)
+                            err => console.warn(` [RealtimeSync] Class ${classKey} error:`, err?.message)
                         ));
                         unsubsRef.current.push(onSnapshot(
                             attRef,
                             snap => handleAttendanceSnapshot(snap, classKey),
-                            err => console.warn(`⚠️ [RealtimeSync] Class ${classKey} attendance error:`, err?.message)
+                            err => console.warn(` [RealtimeSync] Class ${classKey} attendance error:`, err?.message)
                         ));
                     }
                 } else {
@@ -457,13 +382,13 @@ export function useChildrenRealtimeSync() {
                     unsubsRef.current.push(onSnapshot(
                         q,
                         snap => handleSnapshot(snap, null),
-                        err => console.warn('⚠️ [RealtimeSync] Master query error:', err?.message)
+                        err => console.warn(' [RealtimeSync] Master query error:', err?.message)
                     ));
                     const attGroup = collectionGroup(firestore, 'attendance');
                     unsubsRef.current.push(onSnapshot(
                         attGroup,
                         snap => handleAttendanceSnapshot(snap, null),
-                        err => console.warn('⚠️ [RealtimeSync] Master attendance query error:', err?.message)
+                        err => console.warn(' [RealtimeSync] Master attendance query error:', err?.message)
                     ));
                 }
             } else if (isStageAdmin && currentSyncKey === 'STAGE_ADMIN') {
@@ -474,12 +399,12 @@ export function useChildrenRealtimeSync() {
                     unsubsRef.current.push(onSnapshot(
                         childRef,
                         snap => handleSnapshot(snap, classKey),
-                        err => console.warn(`⚠️ [RealtimeSync] Stage class ${classKey} error:`, err?.message)
+                        err => console.warn(` [RealtimeSync] Stage class ${classKey} error:`, err?.message)
                     ));
                     unsubsRef.current.push(onSnapshot(
                         attRef,
                         snap => handleAttendanceSnapshot(snap, classKey),
-                        err => console.warn(`⚠️ [RealtimeSync] Stage class ${classKey} attendance error:`, err?.message)
+                        err => console.warn(` [RealtimeSync] Stage class ${classKey} attendance error:`, err?.message)
                     ));
                 }
             } else {
@@ -489,16 +414,16 @@ export function useChildrenRealtimeSync() {
                 unsubsRef.current.push(onSnapshot(
                     childRef,
                     snap => handleSnapshot(snap, currentSyncKey),
-                    err => console.warn(`⚠️ [RealtimeSync] Class ${currentSyncKey} error:`, err?.message)
+                    err => console.warn(` [RealtimeSync] Class ${currentSyncKey} error:`, err?.message)
                 ));
                 unsubsRef.current.push(onSnapshot(
                     attRef,
                     snap => handleAttendanceSnapshot(snap, currentSyncKey),
-                    err => console.warn(`⚠️ [RealtimeSync] Class ${currentSyncKey} attendance error:`, err?.message)
+                    err => console.warn(` [RealtimeSync] Class ${currentSyncKey} attendance error:`, err?.message)
                 ));
             }
         } catch (setupErr) {
-            console.warn('⚠️ [RealtimeSync] Failed to initialize Firestore listener:', setupErr);
+            console.warn(' [RealtimeSync] Failed to initialize Firestore listener:', setupErr);
         }
 
         return () => {

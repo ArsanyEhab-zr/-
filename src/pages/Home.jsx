@@ -6,7 +6,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import SmartAlerts from '../components/SmartAlerts';
 import ServantProfile from '../components/ServantProfile';
-import { Settings, Users, MapPin, Gift, BookOpen, CalendarDays, Church, UserMinus, UserCheck, X, MessageCircleWarning, FileText, Crown, ArrowRight, Bell, Star, PhoneCall, Award, ChevronRight, QrCode, CreditCard, Target, CheckCircle, UserCircle } from 'lucide-react';
+import { Settings, Users, MapPin, Gift, BookOpen, CalendarDays, Church, UserMinus, UserCheck, X, MessageCircleWarning, FileText, Crown, ArrowRight, Bell, Star, PhoneCall, Award, ChevronRight, QrCode, CreditCard, Target, CheckCircle, UserCircle, Music, Trophy, Flame, User } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -14,6 +14,7 @@ import { Network } from '@capacitor/network';
 import { calculateExactAge } from '../utils/dateUtils';
 import { TENANT_CONFIG } from '../config/tenantConfig';
 import { handleImageError } from '../utils/imageUtils';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 
 export default function Home() {
     const navigate = useNavigate();
@@ -24,7 +25,7 @@ export default function Home() {
     const [pastDate, setPastDate] = useState('');
     const [activities, setActivities] = useState({ targeted: [], executed: [] });
 
-    // 👤 My Profile Modal State
+    // My Profile Modal State
     const [isMyProfileOpen, setIsMyProfileOpen] = useState(false);
 
     useEffect(() => {
@@ -39,7 +40,7 @@ export default function Home() {
         return () => unsubscribe();
     }, []);
 
-    // 🔥 Hydration state for Auth/Local Data
+    // Hydration state for Auth/Local Data
     const [isHydrating, setIsHydrating] = useState(true);
 
     const readAuthState = () => {
@@ -56,7 +57,7 @@ export default function Home() {
     const [authState, setAuthState] = useState(readAuthState);
     const { currentSyncKey, currentServant, isMaster, isLeadership } = authState;
 
-    // 🌟 جلب إعدادات الكنيسة والخدمة
+    // جلب إعدادات الكنيسة والخدمة
     const [appSettings, setAppSettings] = useState({ khedmaName: "الخدمة", osraName: "الأسرة", osraLogo: "", khedmaLogo: "" });
     const [todaysLesson, setTodaysLesson] = useState(null);
     const [curriculumPdfUrl, setCurriculumPdfUrl] = useState("");
@@ -68,18 +69,21 @@ export default function Home() {
         return d.toISOString().split('T')[0];
     }, []);
 
-    // 🔐 عزل البيانات: كل أسرة تشوف أطفالها بس
+    // عزل البيانات: كل أسرة تشوف أطفالها النشطين فقط عبر المصدر الموحد
     const children = useLiveQuery(async () => {
         let kids = [];
         if (isMaster) {
             kids = await db.children.toArray();
+            const allowed = currentServant?.role === 'أمين مرحلة' ? (currentServant.allowedClasses || []) : undefined;
+            return getActiveValidChildren(kids, null, { allowedSyncKeys: allowed });
         } else if (currentSyncKey) {
             kids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
+            return getActiveValidChildren(kids, null, { syncKey: currentSyncKey });
         }
-        return (kids || []).filter(c => !c.isDeleted);
-    }, [currentSyncKey, isMaster]);
+        return [];
+    }, [currentSyncKey, isMaster, currentServant?.role, (currentServant?.allowedClasses || []).join(',')]);
 
-    // 🌟 عدد الأحداث العامة الغير مقروءة
+    // عدد الأحداث العامة الغير مقروءة
     const unseenGlobalEventsCount = useLiveQuery(() => {
         const lastViewed = parseInt(localStorage.getItem('lastSeenGlobalEventTime') || '0', 10);
         const todayStr = new Date().toISOString().split('T')[0];
@@ -222,7 +226,7 @@ export default function Home() {
         return { birthdays, topStreaks, needsVisitation };
     }, [children, isLeadership]);
 
-    // 🌟🌟🌟 نظام الإشعارات الذكي (مراقبة النت وأعياد الميلاد) 🌟🌟🌟
+    // نظام الإشعارات الذكي (مراقبة النت وأعياد الميلاد)
     useEffect(() => {
         const setupNotifications = async () => {
             try {
@@ -238,7 +242,7 @@ export default function Home() {
                             await LocalNotifications.schedule({
                                 notifications: [
                                     {
-                                        title: "النت رجع يا هندسة! 🌐",
+                                        title: "النت رجع يا هندسة! ",
                                         body: "عندك داتا وملاحظات متسجلة أوفلاين، افتح الأبلكيشن واعمل مزامنة عشان متضيعش.",
                                         id: 100,
                                         schedule: { at: new Date(Date.now() + 1000) },
@@ -303,7 +307,7 @@ export default function Home() {
     const generateMissedFridayMsg = (child, specificTarget = null) => {
         const title = child.gender === 'بنت' ? 'مخدومتنا' : 'مخدومنا';
         const namePart = child.name ? child.name.split(' ')[0] : '';
-        let msg = `وحشتنا يا ${title} ${namePart ? `(${namePart})` : ''}! 🥺💔\nمجتش ليه الجمعة اللي فاتت؟ مكانك كان فاضي، مستنيينك الجمعة الجاية ضروري!`;
+        let msg = `وحشتنا يا ${title} ${namePart ? `(${namePart})` : ''}! \nمجتش ليه الجمعة اللي فاتت؟ مكانك كان فاضي، مستنيينك الجمعة الجاية ضروري!`;
 
         let phoneStr = '';
         if (specificTarget === 'father' && child.fatherPhone) phoneStr = child.fatherPhone;
@@ -351,7 +355,7 @@ export default function Home() {
         if (curriculumPdfUrl) {
             navigate('/pdf-viewer', { state: { pdfUrl: curriculumPdfUrl } });
         } else {
-            alert("⚠️ لم يتم رفع منهج (ملف PDF) لهذه الأسرة بعد. يمكنك رفعه من صفحة الإعدادات أو لوحة الإدارة.");
+            alert(" لم يتم رفع منهج (ملف PDF) لهذه الأسرة بعد. يمكنك رفعه من صفحة الإعدادات أو لوحة الإدارة.");
         }
     };
 
@@ -363,7 +367,7 @@ export default function Home() {
                 <div className="relative flex flex-col items-center animate-in fade-in zoom-in duration-700">
                     <div className="w-32 h-32 mb-8 relative">
                         <div className="absolute inset-0 bg-amber-400 rounded-full blur-2xl opacity-20 animate-pulse"></div>
-                        <img src="/logo.png" alt="Koinonia Logo" className="w-full h-full object-contain relative z-10 drop-shadow-2xl" onError={handleImageError} />
+                        <img src="/logo.png?v=3" alt="شعار مدرسة كينونيا" className="w-full h-full object-contain relative z-10 drop-shadow-2xl" onError={handleImageError} />
                     </div>
                     <h1 className="text-3xl font-black text-white mb-2 tracking-wide">كينـونـيـا</h1>
                     <p className="text-indigo-200/80 font-medium text-sm mb-8 animate-pulse">جاري تحميل البيانات...</p>
@@ -391,34 +395,28 @@ export default function Home() {
 
             <main className="relative z-10 max-w-4xl mx-auto px-4 pt-6">
 
-                <header className="bg-white/80 backdrop-blur-md rounded-[2.5rem] shadow-sm border border-slate-200 p-6 mb-6">
-                    <div className="flex justify-between items-start">
-                        <div className="flex gap-4 items-center">
+                <header className="coptic-card rounded-[2rem] sm:rounded-[2.5rem] p-4 sm:p-6 mb-6">
+                    <div className="flex justify-between items-start gap-3">
+                        <div className="flex gap-3 sm:gap-4 items-center min-w-0">
 
                             <div className="relative flex shrink-0">
                                 {!isMaster && (
                                     appSettings.osraLogo || TENANT_CONFIG.DEFAULT_OSRA_LOGO ? (
-                                        <img src={appSettings.osraLogo || TENANT_CONFIG.DEFAULT_OSRA_LOGO} alt="لوجو الأسرة" width="64" height="64" loading="lazy" decoding="async" onError={handleImageError} className="w-16 h-16 rounded-full border-4 border-white shadow-md z-10 bg-slate-100 object-cover" />
+                                        <img src={appSettings.osraLogo || TENANT_CONFIG.DEFAULT_OSRA_LOGO} alt="لوجو الأسرة" width="64" height="64" loading="lazy" decoding="async" onError={handleImageError} className="w-13 h-13 sm:w-16 sm:h-16 rounded-full border-3 sm:border-4 border-white shadow-md z-10 bg-slate-100 object-cover" />
                                     ) : (
-                                        <div className="w-16 h-16 rounded-full border-4 border-white shadow-md z-10 bg-indigo-100 flex items-center justify-center text-xl font-black text-indigo-500">
+                                        <div className="w-13 h-13 sm:w-16 sm:h-16 rounded-full border-3 sm:border-4 border-white shadow-md z-10 bg-[#FAF3E3] flex items-center justify-center text-lg sm:text-xl font-black text-[#1B2A59]">
                                             {appSettings.osraName ? appSettings.osraName.charAt(0) : "أ"}
                                         </div>
                                     )
                                 )}
-                                {appSettings.khedmaLogo || TENANT_CONFIG.DEFAULT_KHEDMA_LOGO ? (
-                                    <img src={appSettings.khedmaLogo || TENANT_CONFIG.DEFAULT_KHEDMA_LOGO} alt="لوجو الخدمة" width="64" height="64" loading="lazy" decoding="async" onError={handleImageError} className={`w-16 h-16 rounded-full border-4 border-white shadow-md bg-slate-100 object-cover ${!isMaster ? '-mr-6' : ''}`} />
-                                ) : (
-                                    <div className={`w-16 h-16 rounded-full border-4 border-white shadow-md bg-purple-100 flex items-center justify-center text-xl font-black text-purple-500 ${!isMaster ? '-mr-6' : ''}`}>
-                                        {appSettings.khedmaName ? appSettings.khedmaName.charAt(0) : "خ"}
-                                    </div>
-                                )}
+                                <img src={appSettings.khedmaLogo || TENANT_CONFIG.DEFAULT_KHEDMA_LOGO || '/logo.png?v=3'} alt="شعار مدرسة كينونيا" width="64" height="64" loading="lazy" decoding="async" onError={handleImageError} className={`w-13 h-13 sm:w-16 sm:h-16 rounded-full border-3 sm:border-4 border-white shadow-md bg-white object-contain ${!isMaster ? '-mr-5 sm:-mr-6' : ''}`} />
                             </div>
 
-                            <div>
-                                <h2 className="text-xs md:text-sm font-black text-slate-500 mb-1">{appSettings.osraName}</h2>
-                                <h1 className="text-xl md:text-2xl lg:text-3xl font-black text-indigo-900 mb-1">{appSettings.khedmaName}</h1>
+                            <div className="min-w-0">
+                                <h2 className="text-xs md:text-sm font-black text-[#C8942E] mb-0.5 truncate">{appSettings.osraName}</h2>
+                                <h1 className="text-lg sm:text-2xl lg:text-3xl font-black text-[#1B2A59] mb-1 leading-snug">{appSettings.khedmaName}</h1>
 
-                                {/* 🌟 زرار الكلندر موجود للكل يقدر يدوس عليه */}
+                                {/* زرار الكلندر موجود للكل يقدر يدوس عليه */}
                                 <div
                                     onClick={() => {
                                         localStorage.setItem('lastSeenGlobalEventTime', Date.now().toString());
@@ -463,14 +461,14 @@ export default function Home() {
 
 
 
-                {/* 🌟 Smart Alerts (Phase 6) */}
+                {/* Smart Alerts (Phase 6) */}
                 <SmartAlerts />
 
-                {/* 🌟 التطبيقات الذكية المتغيرة (تم إزالتها وتحويلها لبطاقات رئيسية بناءً على طلب المستخدم) */}
+                {/* التطبيقات الذكية المتغيرة (تم إزالتها وتحويلها لبطاقات رئيسية بناءً على طلب المستخدم) */}
 
 
 
-                {/* 🌟 لوحة الكاهن الشاملة (تظهر فقط للأدمن/الكاهن) */}
+                {/* لوحة الكاهن الشاملة (تظهر فقط للأدمن/الكاهن) */}
                 {isMaster && currentServant.role !== 'أمين مرحلة' && (
                     <Link to="/master-dashboard" className="mb-8 flex items-center justify-between bg-linear-to-r from-amber-500 to-yellow-500 p-4 rounded-3xl shadow-lg shadow-amber-500/20 active:scale-95 transition-transform border border-amber-300">
                         <div className="flex items-center gap-3 text-white">
@@ -486,7 +484,7 @@ export default function Home() {
                     </Link>
                 )}
 
-                {/* 🌟 Classes Dashboard (Central Control Room) */}
+                {/* Classes Dashboard (Central Control Room) */}
                 {isMaster && (
                     <div className="mb-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
                         <h2 className="text-xl font-black text-indigo-900 mb-4 flex items-center gap-2">
@@ -523,7 +521,7 @@ export default function Home() {
                     </div>
                 )}
 
-                {/* 🌟 3 Primary Cards */}
+                {/* 3 Primary Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
                     {/* 1. سجل الغياب */}
                     {!isMaster && (
@@ -540,15 +538,15 @@ export default function Home() {
                                 <button onClick={() => setModalState({ isOpen: true, type: 'absent' })} className="bg-red-600 hover:bg-red-700 text-white py-2.5 rounded-xl text-xs font-black shadow-md transition-all flex items-center justify-center gap-1.5 w-full">
                                     <UserMinus size={14} /> مين غاب؟
                                 </button>
-                                <div className="flex gap-2 w-full">
-                                    <button onClick={() => setModalState({ isOpen: true, type: 'service' })} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1.5">
-                                        <UserCheck size={14} /> حضر الخدمة
+                                <div className="grid grid-cols-3 gap-1.5 w-full">
+                                    <button onClick={() => setModalState({ isOpen: true, type: 'service' })} className="bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-1 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1">
+                                        <UserCheck size={13} className="shrink-0" /> <span>الخدمة</span>
                                     </button>
-                                    <button onClick={() => setModalState({ isOpen: true, type: 'liturgy' })} className="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1.5">
-                                        <Church size={14} /> حضر القداس
+                                    <button onClick={() => setModalState({ isOpen: true, type: 'liturgy' })} className="bg-[#1B2A59] hover:bg-[#253875] text-white py-2 px-1 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1">
+                                        <Church size={13} className="shrink-0" /> <span>القداس</span>
                                     </button>
-                                    <button onClick={() => setModalState({ isOpen: true, type: 'tasbeha' })} className="flex-1 bg-purple-600 hover:bg-purple-700 text-white py-2 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1.5">
-                                        🎵 التسبحة
+                                    <button onClick={() => setModalState({ isOpen: true, type: 'tasbeha' })} className="bg-purple-700 hover:bg-purple-800 text-white py-2 px-1 rounded-xl text-[11px] font-black shadow-md transition-all flex items-center justify-center gap-1">
+                                        <Music size={13} className="shrink-0" /> <span>التسبحة</span>
                                     </button>
                                 </div>
                             </div>
@@ -577,8 +575,8 @@ export default function Home() {
                             </div>
 
                             <div className="w-full pt-4 border-t border-slate-100 mt-auto">
-                                <button onClick={() => setModalState({ isOpen: true, type: 'champions' })} className="w-full bg-amber-500 hover:bg-amber-600 text-white py-2.5 rounded-xl text-xs font-black shadow-md transition-all flex items-center justify-center gap-1.5">
-                                    🏆 عرض مخدومين المواظبة
+                                <button onClick={() => setModalState({ isOpen: true, type: 'champions' })} className="w-full bg-[#C8942E] hover:bg-amber-700 text-white py-2.5 rounded-xl text-xs font-black shadow-md transition-all flex items-center justify-center gap-1.5">
+                                    <Trophy size={15} /> عرض مخدومين المواظبة
                                 </button>
                             </div>
                         </div>
@@ -596,7 +594,7 @@ export default function Home() {
                     )}
                 </div>
 
-                {/* 🌟 تسجيل حضور الخادم الذاتي (Self Check-in) */}
+                {/* تسجيل حضور الخادم الذاتي (Self Check-in) */}
                 {!isMaster && (
                     <div className="mb-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
                         <button
@@ -621,7 +619,7 @@ export default function Home() {
                     </div>
                 )}
 
-                {/* 🌟 دليل الأبطال (Deacons Directory) */}
+                {/* دليل الأبطال (Deacons Directory) */}
                 {!isMaster && (
                     <div className="mb-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
                         <button
@@ -646,7 +644,7 @@ export default function Home() {
                     </div>
                 )}
 
-                {/* 🌟 Sections for Exams and Curriculum */}
+                {/* Sections for Exams and Curriculum */}
                 {!isMaster && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
                         <Link to="/exams" className="bg-white p-5 rounded-2xl shadow-md border border-slate-100 flex items-center gap-4 hover:bg-slate-50 transition-all duration-300">
@@ -674,7 +672,7 @@ export default function Home() {
                     </div>
                 )}
 
-                {/* 🌟 أدوات QR — تسجيل حضور وطباعة كارنيهات */}
+                {/* أدوات QR — تسجيل حضور وطباعة كارنيهات */}
                 {!isMaster && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
                         <Link to="/qr-attendance" className="bg-white p-5 rounded-2xl shadow-md border border-slate-100 flex items-center gap-4 hover:bg-slate-50 transition-all duration-300">
@@ -699,7 +697,7 @@ export default function Home() {
                     </div>
                 )}
 
-                {/* 🎯 متابعة أنشطة الخدمة (Read-Only) */}
+                {/* متابعة أنشطة الخدمة (Read-Only) */}
                 {!isMaster && (
                     <div className="bg-white p-6 rounded-[2rem] shadow-sm border border-slate-100 mb-8">
                         <h3 className="text-lg font-black text-slate-800 mb-6 flex items-center gap-2">
@@ -759,8 +757,8 @@ export default function Home() {
                                 {modalState.type === 'absent' && <><UserMinus size={20} /> مين غاب؟</>}
                                 {modalState.type === 'service' && <><BookOpen size={20} /> حضروا الخدمة</>}
                                 {modalState.type === 'liturgy' && <><Church size={20} /> حضروا القداس</>}
-                                {modalState.type === 'tasbeha' && <>🎵 حضروا التسبحة</>}
-                                {modalState.type === 'champions' && <><Award size={20} className="text-amber-500 animate-bounce" /> مخدومين المواظبة</>}
+                                {modalState.type === 'tasbeha' && <><Music size={20} /> حضروا التسبحة</>}
+                                {modalState.type === 'champions' && <><Award size={20} className="text-[#C8942E]" /> مخدومين المواظبة</>}
                             </h2>
                             <button onClick={() => setModalState({ isOpen: false, type: null })} className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-500 hover:bg-slate-200 transition-colors"><X size={16} /></button>
                         </div>
@@ -772,13 +770,13 @@ export default function Home() {
                                         widgetData.topStreaks.map((child, index) => (
                                             <div key={child.id} className="flex justify-between items-center bg-amber-50/50 p-3.5 rounded-2xl border border-amber-100 shadow-sm">
                                                 <div className="flex items-center gap-2.5">
-                                                    <span className="w-6 h-6 rounded-full bg-amber-500 text-white font-black text-xs flex items-center justify-center">
+                                                    <span className="w-6 h-6 rounded-full bg-[#C8942E] text-white font-black text-xs flex items-center justify-center">
                                                         {index + 1}
                                                     </span>
                                                     <span className="font-black text-xs text-slate-800">{child.name}</span>
                                                 </div>
-                                                <span className="text-xs font-black text-amber-700 bg-amber-100 px-3 py-1 rounded-xl flex items-center gap-1">
-                                                    {child.streak} مواظبة 🔥
+                                                <span className="text-xs font-black text-amber-800 bg-amber-100 px-3 py-1 rounded-xl flex items-center gap-1">
+                                                    <Flame size={13} className="text-amber-600" /> {child.streak} مواظبة
                                                 </span>
                                             </div>
                                         ))
@@ -790,18 +788,18 @@ export default function Home() {
                                 <>
                                     {reportBoys.length > 0 && (
                                         <div className="mb-6">
-                                            <h3 className="bg-blue-50 text-blue-700 font-black text-xs py-2 px-3 rounded-lg mb-3 inline-flex items-center gap-1">
-                                                ولاد 👦 ({reportBoys.length})
+                                            <h3 className="bg-blue-50 text-blue-700 font-black text-xs py-2 px-3 rounded-lg mb-3 inline-flex items-center gap-1.5">
+                                                <User size={13} /> ولاد ({reportBoys.length})
                                             </h3>
                                             <div className="space-y-2">
                                                 {reportBoys.map(child => (
-                                                    <div key={child.id} className="flex justify-between items-center bg-white p-3 rounded-2xl border border-slate-200 shadow-sm">
+                                                    <div key={child.id} className="flex justify-between items-center gap-2 bg-white p-3 rounded-2xl border border-slate-200 shadow-sm">
                                                         <span className="font-black text-xs text-slate-700">{child.name || 'بدون اسم'}</span>
                                                         {modalState.type === 'absent' && (
-                                                            <div className="flex gap-1 flex-wrap">
-                                                                {child.fatherPhone && <a href={generateMissedFridayMsg(child, 'father')} target="_blank" rel="noreferrer" className="bg-blue-600 text-blue-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-blue-700">👨 أب</a>}
-                                                                {child.motherPhone && <a href={generateMissedFridayMsg(child, 'mother')} target="_blank" rel="noreferrer" className="bg-pink-600 text-pink-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-pink-700">👩 أم</a>}
-                                                                {child.childPhone && <a href={generateMissedFridayMsg(child, 'child')} target="_blank" rel="noreferrer" className="bg-green-600 text-green-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-green-700">👦 مخدوم</a>}
+                                                            <div className="flex gap-1 flex-wrap justify-end">
+                                                                {child.fatherPhone && <a href={generateMissedFridayMsg(child, 'father')} target="_blank" rel="noreferrer" className="bg-blue-600 text-blue-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-blue-700"><PhoneCall size={10} /> أب</a>}
+                                                                {child.motherPhone && <a href={generateMissedFridayMsg(child, 'mother')} target="_blank" rel="noreferrer" className="bg-pink-600 text-pink-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-pink-700"><PhoneCall size={10} /> أم</a>}
+                                                                {child.childPhone && <a href={generateMissedFridayMsg(child, 'child')} target="_blank" rel="noreferrer" className="bg-green-600 text-green-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-green-700"><PhoneCall size={10} /> مخدوم</a>}
                                                                 {(!child.fatherPhone && !child.motherPhone && !child.childPhone) && <a href={generateMissedFridayMsg(child)} target="_blank" rel="noreferrer" className="bg-slate-600 text-slate-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-slate-700"><MessageCircleWarning size={12} /> رسالة</a>}
                                                             </div>
                                                         )}
@@ -813,18 +811,18 @@ export default function Home() {
 
                                     {reportGirls.length > 0 && (
                                         <div>
-                                            <h3 className="bg-pink-50 text-pink-700 font-black text-xs py-2 px-3 rounded-lg mb-3 inline-flex items-center gap-1">
-                                                بنات 👧 ({reportGirls.length})
+                                            <h3 className="bg-pink-50 text-pink-700 font-black text-xs py-2 px-3 rounded-lg mb-3 inline-flex items-center gap-1.5">
+                                                <User size={13} /> بنات ({reportGirls.length})
                                             </h3>
                                             <div className="space-y-2">
                                                 {reportGirls.map(child => (
-                                                    <div key={child.id} className="flex justify-between items-center bg-white p-3 rounded-2xl border border-slate-200 shadow-sm">
+                                                    <div key={child.id} className="flex justify-between items-center gap-2 bg-white p-3 rounded-2xl border border-slate-200 shadow-sm">
                                                         <span className="font-black text-xs text-slate-700">{child.name || 'بدون اسم'}</span>
                                                         {modalState.type === 'absent' && (
-                                                            <div className="flex gap-1 flex-wrap">
-                                                                {child.fatherPhone && <a href={generateMissedFridayMsg(child, 'father')} target="_blank" rel="noreferrer" className="bg-blue-600 text-blue-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-blue-700">👨 أب</a>}
-                                                                {child.motherPhone && <a href={generateMissedFridayMsg(child, 'mother')} target="_blank" rel="noreferrer" className="bg-pink-600 text-pink-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-pink-700">👩 أم</a>}
-                                                                {child.childPhone && <a href={generateMissedFridayMsg(child, 'child')} target="_blank" rel="noreferrer" className="bg-green-600 text-green-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-green-700">👦 مخدوم</a>}
+                                                            <div className="flex gap-1 flex-wrap justify-end">
+                                                                {child.fatherPhone && <a href={generateMissedFridayMsg(child, 'father')} target="_blank" rel="noreferrer" className="bg-blue-600 text-blue-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-blue-700"><PhoneCall size={10} /> أب</a>}
+                                                                {child.motherPhone && <a href={generateMissedFridayMsg(child, 'mother')} target="_blank" rel="noreferrer" className="bg-pink-600 text-pink-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-pink-700"><PhoneCall size={10} /> أم</a>}
+                                                                {child.childPhone && <a href={generateMissedFridayMsg(child, 'child')} target="_blank" rel="noreferrer" className="bg-green-600 text-green-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-green-700"><PhoneCall size={10} /> مخدوم</a>}
                                                                 {(!child.fatherPhone && !child.motherPhone && !child.childPhone) && <a href={generateMissedFridayMsg(child)} target="_blank" rel="noreferrer" className="bg-slate-600 text-slate-50 px-2 py-1 rounded-lg text-[10px] font-black flex items-center gap-1 hover:bg-slate-700"><MessageCircleWarning size={12} /> رسالة</a>}
                                                             </div>
                                                         )}
@@ -844,7 +842,7 @@ export default function Home() {
                 </div>
             )}
 
-            {/* 👤 My Profile Modal (Self View - Editable) */}
+            {/* My Profile Modal (Self View - Editable) */}
             <ServantProfile
                 servantData={null}
                 isOpen={isMyProfileOpen}

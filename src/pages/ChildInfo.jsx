@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import useAutoSync from '../hooks/useAutoSync';
-import { ArrowRight, Phone, MapPin, ClipboardList, Briefcase, Calendar, Info, Map, AlertTriangle, PartyPopper } from 'lucide-react';
+import { ArrowRight, Phone, MapPin, ClipboardList, Briefcase, Calendar, Info, Map, AlertTriangle, PartyPopper, User } from 'lucide-react';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 
 export default function ChildInfo() {
@@ -11,10 +11,10 @@ export default function ChildInfo() {
     const navigate = useNavigate();
     const { triggerAutoSync } = useAutoSync();
 
-    // 🌟 نستخرج ID من الـ URL فقط ليكون المصدر الوحيد للحقيقة
+    // نستخرج ID من الـ URL فقط ليكون المصدر الوحيد للحقيقة
     const childId = String(id);
 
-    // 🌟 تحديث البيانات في الخلفية فور فتح البروفايل
+    // تحديث البيانات في الخلفية فور فتح البروفايل
     useEffect(() => {
         triggerAutoSync();
     }, [triggerAutoSync]);
@@ -45,7 +45,7 @@ export default function ChildInfo() {
     const themeColor = isGirl ? 'pink' : 'blue';
     const primaryPhone = child.whatsappTarget === 'father' ? child.fatherPhone : child.whatsappTarget === 'child' ? child.childPhone : child.motherPhone || child.phone;
 
-    // 🌟 فحص عيد الميلاد جوه الملف
+    // فحص عيد الميلاد جوه الملف
     const isBirthdayToday = (birthDateStr) => {
         if (!birthDateStr) return false;
         const str = String(birthDateStr);
@@ -78,20 +78,20 @@ export default function ChildInfo() {
         <div className="min-h-screen bg-slate-50 relative pb-20 font-sans" dir="rtl">
             <div className="relative z-10 max-w-3xl mx-auto px-4 pt-6 animate-in fade-in duration-500">
 
-                {/* 🥳 يافطة الاحتفال لو عيد ميلاده النهارده */}
+                {/* يافطة الاحتفال لو عيد ميلاده النهارده */}
                 {isBday && (
                     <div className="bg-linear-to-r from-pink-500 via-purple-500 to-yellow-500 p-1 rounded-3xl mb-4 shadow-lg animate-pulse">
                         <div className="bg-white/20 backdrop-blur-sm px-4 py-3 rounded-[1.3rem] flex items-center justify-center gap-2 text-white font-black text-sm">
-                            <PartyPopper size={20} /> كل سنة وأنت طيب! النهارده عيد ميلاد المخدوم 🎉
+                            <PartyPopper size={20} /> كل سنة وأنت طيب! النهارده عيد ميلاد المخدوم
                         </div>
                     </div>
                 )}
 
-                {/* ─── Header ─── */}
+                {/* Header */}
                 <div className="flex items-center justify-between mb-6 bg-white/90 backdrop-blur-md p-5 rounded-[2.5rem] shadow-sm border border-slate-200">
                     <div className="flex items-center gap-4">
-                        <div className={`w-20 h-20 rounded-full bg-${themeColor}-100 flex items-center justify-center text-4xl shadow-inner overflow-hidden border-4 ${isBday ? 'border-yellow-400' : 'border-white'}`}>
-                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : (isGirl ? '👧' : '👦')}
+                        <div className={`w-20 h-20 rounded-full bg-${themeColor}-100 flex items-center justify-center shadow-inner overflow-hidden border-4 shrink-0 ${isBday ? 'border-yellow-400' : 'border-white'}`}>
+                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : <User size={34} className={isGirl ? 'text-pink-500' : 'text-[#1B2A59]'} />}
                         </div>
                         <div>
                             <h1 className="text-xl md:text-2xl font-black text-slate-800">{(!isGirl && child.isOrdained) ? (child.ordinationRank || 'شماس') + ' / ' : ''}{child.name}</h1>
@@ -105,7 +105,7 @@ export default function ChildInfo() {
                     </button>
                 </div>
 
-                {/* ─── 📋 بطاقة البيانات الشاملة ─── */}
+                {/* ─── بطاقة البيانات الشاملة ─── */}
                 <section className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-200 mb-6">
                     <h3 className="text-lg font-black text-slate-800 mb-5 flex items-center gap-2 border-b border-slate-100 pb-3">
                         <Info className="text-blue-500" size={20} /> بيانات المخدوم
@@ -196,7 +196,7 @@ export default function ChildInfo() {
                 </section>
 
 
-                {/* ─── 📝 سجل ملاحظات الافتقاد ─── */}
+                {/* ─── سجل ملاحظات الافتقاد ─── */}
                 <section className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-200">
                     <h3 className="text-lg font-black text-slate-800 mb-4 flex items-center gap-2 border-b border-slate-100 pb-3">
                         <ClipboardList className="text-indigo-500" size={20} /> سجل الافتقاد السابق

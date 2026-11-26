@@ -2,7 +2,7 @@ import { db } from './database';
 import { firestore } from './firebase';
 import { collection, collectionGroup, getDocs, doc, setDoc, deleteDoc, getDoc, getDocFromServer } from 'firebase/firestore';
 
-// 🌟 استدعاء دوال التشفير وفك التشفير اللي عملناهم
+// استدعاء دوال التشفير وفك التشفير اللي عملناهم
 import { encryptData, decryptData } from '../encryption';
 import { runIdMigration } from './migration';
 import { ensureCleanChildId, isCleanChildId } from '../utils/idGenerator';
@@ -16,12 +16,59 @@ import {
     normalizeToValidSyncKey
 } from '../utils/nameUtils';
 import { isValidProfilePic, resolveProtectedProfilePic } from '../utils/imageUtils';
+import { upgradeDataUriToCloudinary } from '../utils/cloudinary';
+import { extractConfiguredSyncKeySet } from '../utils/activeChildrenFilter';
 
-// 🔒 Global sync mutex promise locks to guarantee single execution
+// Global sync mutex promise locks to guarantee single execution
 let activeSyncPromise = null;
 let activeReconcilePromise = null;
+let activeRestorePromise = null;
 
-// 🧹 فلتر سحري لتنظيف الداتا (أسرع من السرياليزيشن)
+// Safety timeout for every lock: the UI (جاري التحديث / جاري المزامنة) can NEVER hang longer than this.
+const LOCK_SAFETY_TIMEOUT_MS = 12000;
+
+// If a guarded job exceeded the safety timeout, it keeps running in the background. While it does,
+// new callers get an immediate "still running" result instead of starting a second overlapping job.
+const backgroundJobsStillRunning = { sync: false, reconcile: false };
+
+/**
+ * Runs `jobFactory()` under a lock with a guaranteed 12s safety timeout.
+ * - Returns the job result, or `timeoutResult` if the job takes longer than 12 seconds.
+ * - The lock is ALWAYS released in `finally`, so callers can never deadlock or spin forever.
+ *
+ * @param {'sync'|'reconcile'} jobName
+ * @param {() => Promise<any>} jobFactory
+ * @param {any} timeoutResult
+ * @returns {Promise<any>}
+ */
+function runJobWithSafetyTimeout(jobName, jobFactory, timeoutResult) {
+    let timer = null;
+    let timedOut = false;
+
+    const jobPromise = Promise.resolve()
+        .then(jobFactory)
+        .finally(() => {
+            if (timedOut) {
+                backgroundJobsStillRunning[jobName] = false;
+                console.log(` [${jobName}] Background job that exceeded the safety timeout has now finished.`);
+            }
+        });
+
+    const timeoutPromise = new Promise(resolve => {
+        timer = setTimeout(() => {
+            timedOut = true;
+            backgroundJobsStillRunning[jobName] = true;
+            console.warn(` [${jobName}] Exceeded ${LOCK_SAFETY_TIMEOUT_MS / 1000}s safety timeout — releasing lock so the UI never hangs.`);
+            resolve(timeoutResult);
+        }, LOCK_SAFETY_TIMEOUT_MS);
+    });
+
+    return Promise.race([jobPromise, timeoutPromise]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+// فلتر سحري لتنظيف الداتا (أسرع من السرياليزيشن)
 const cleanData = (obj) => {
     const cleaned = { ...obj };
     for (const key in cleaned) {
@@ -32,7 +79,7 @@ const cleanData = (obj) => {
     return cleaned;
 };
 
-// 🛠️ دالة مساعدة لتنسيق اللستة في التقرير عشان متكونش طويلة جداً ومزعجة
+// دالة مساعدة لتنسيق اللستة في التقرير عشان متكونش طويلة جداً ومزعجة
 const formatDetailedList = (list) => {
     const safeList = list || [];
     if (safeList.length === 0) return "لا يوجد";
@@ -126,7 +173,7 @@ export function isSystemOrAccidentalDelete(child) {
 }
 
 /**
- * 🛡️ Safely deletes a child and their associated attendance/grades from local Dexie.
+ * Safely deletes a child and their associated attendance/grades from local Dexie.
  * Strictly validates childId to prevent IDBKeyRange DataErrors on invalid or NaN keys.
  * 
  * @param {any} rawId - The child ID
@@ -203,8 +250,14 @@ export const processCloudDoc = (docSnap) => {
             data.id = docSnap.id;
         }
         // Merge top-level metadata flags if present (e.g., tombstone markers)
-        if (rawData.isDeleted === true) data.isDeleted = true;
+        if (rawData.isDeleted === true || rawData.deleted === true) {
+            data.isDeleted = true;
+            data.deleted = true;
+        }
         if (rawData.movedTo) data.movedTo = rawData.movedTo;
+        if (rawData.mergedInto && !data.mergedInto) data.mergedInto = rawData.mergedInto;
+        if (rawData.mergedIntoCode && !data.mergedIntoCode) data.mergedIntoCode = rawData.mergedIntoCode;
+        if (rawData.archiveReason && !data.archiveReason) data.archiveReason = rawData.archiveReason;
         if (rawData.deletedAt && !data.deletedAt) data.deletedAt = rawData.deletedAt;
         if (rawData.deletedBy && !data.deletedBy) data.deletedBy = rawData.deletedBy;
         if (rawData.updatedAt && parseTimestampMs(rawData.updatedAt) > parseTimestampMs(data.updatedAt)) {
@@ -225,22 +278,31 @@ export const processCloudDoc = (docSnap) => {
  */
 export const buildCloudChildDocument = (childObj) => {
     const cleaned = cleanData(childObj);
+    const isDel = Boolean(cleaned.isDeleted || cleaned.deleted);
+    cleaned.isDeleted = isDel;
+    cleaned.deleted = isDel;
     const payload = encryptData(cleaned);
     const docBody = {
         payload,
         syncKey: cleaned.syncKey || '',
-        isDeleted: Boolean(cleaned.isDeleted),
-        updatedAt: cleaned.updatedAt || Date.now()
+        isDeleted: isDel,
+        deleted: isDel,
+        updatedAt: cleaned.updatedAt || Date.now(),
+        movedTo: cleaned.movedTo || null,
+        mergedInto: cleaned.mergedInto || cleaned.mergedIntoCode || null,
+        mergedIntoCode: cleaned.mergedIntoCode || cleaned.mergedInto || null,
+        archiveReason: cleaned.archiveReason || null,
+        deletedAt: isDel ? (cleaned.deletedAt || null) : null,
+        deletedBy: isDel ? (cleaned.deletedBy || null) : null,
+        // Ensure stale unencrypted top-level profilePic is cleared so encrypted payload is single source of truth
+        profilePic: null
     };
-    if (cleaned.movedTo) docBody.movedTo = cleaned.movedTo;
-    if (cleaned.deletedAt) docBody.deletedAt = cleaned.deletedAt;
-    if (cleaned.deletedBy) docBody.deletedBy = cleaned.deletedBy;
     if (cleaned.lastModifiedBy) docBody.lastModifiedBy = cleaned.lastModifiedBy;
     return docBody;
 };
 
 /**
- * 🛡️ Strictly deduplicates a list of cloud children documents for a specific class (Osra).
+ * Strictly deduplicates a list of cloud children documents for a specific class (Osra).
  *
  * CRITICAL RULE (Part 3):
  * - NEVER deletes or merges children based on fuzzy name matching or empty phone numbers!
@@ -254,7 +316,10 @@ export const buildCloudChildDocument = (childObj) => {
  * @param {Array<object>} rawCloudChildren - Array of child objects from Firestore
  * @returns {Promise<{ canonicalChildren: Array<object>, purgedCount: number }>}
  */
-export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren = []) {
+export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren = [], options = {}) {
+    // EMERGENCY SAFETY: automatic sync paths are READ-ONLY. They never delete cloud docs, never purge
+    // local children, and never merge by name. Only an explicit admin action may pass `allowDestructiveMerge: true`.
+    const allowDestructiveMerge = options?.allowDestructiveMerge === true;
     if (!syncKey || !rawCloudChildren || rawCloudChildren.length === 0) {
         return { canonicalChildren: rawCloudChildren || [], purgedCount: 0 };
     }
@@ -279,7 +344,7 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
 
         // Do not merge deleted tombstones with active records unless they share the exact same ID
         const idKey = String(cleanId).trim();
-        const strictCompositeKey = !child.isDeleted ? buildStrictDuplicateKey(child, classKey) : null;
+        const strictCompositeKey = (!child.isDeleted && allowDestructiveMerge) ? buildStrictDuplicateKey(child, classKey) : null;
 
         let matchedGroupIdx = -1;
         if (idKey && idToGroupIndex.has(idKey)) {
@@ -368,7 +433,12 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
         return { canonicalChildren, purgedCount: 0 };
     }
 
-    console.log(`🧹 [Strict Deduplication] Resolving ${loserToWinnerMap.size} exact duplicate cloud records in ${classKey}...`);
+    if (!allowDestructiveMerge) {
+        // Read-only mode: return the in-memory merged view; touch nothing in Firestore or Dexie.
+        return { canonicalChildren, purgedCount: 0 };
+    }
+
+    console.log(` [Strict Deduplication] Resolving ${loserToWinnerMap.size} exact duplicate cloud records in ${classKey}...`);
 
     // 3. Save merged winner data (preserving profilePic & combined fields) and remove exact duplicate loser docs
     if (navigator.onLine) {
@@ -393,11 +463,11 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
                         await deleteDoc(doc(firestore, 'Osras', classKey, 'children', String(loser.rawId)));
                     }
                 } catch (delErr) {
-                    console.warn(`⚠️ Failed deleting exact duplicate cloud child doc ${loser.id}:`, delErr?.message);
+                    console.warn(` Failed deleting exact duplicate cloud child doc ${loser.id}:`, delErr?.message);
                 }
             }));
         } catch (delErr) {
-            console.warn(`⚠️ Cloud delete duplicate children warning:`, delErr?.message);
+            console.warn(` Cloud delete duplicate children warning:`, delErr?.message);
         }
 
         // 4. Combine & migrate cloud attendance references in Firestore from loser ID to winner ID
@@ -439,7 +509,7 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
                 }
             }
         } catch (attMigErr) {
-            console.warn(`⚠️ Cloud attendance migration warning in ${classKey}:`, attMigErr?.message);
+            console.warn(` Cloud attendance migration warning in ${classKey}:`, attMigErr?.message);
         }
 
         // 5. Combine & migrate cloud exam grades in Firestore
@@ -465,7 +535,7 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
                 }
             }
         } catch (grdMigErr) {
-            console.warn(`⚠️ Cloud grades migration warning in ${classKey}:`, grdMigErr?.message);
+            console.warn(` Cloud grades migration warning in ${classKey}:`, grdMigErr?.message);
         }
     }
 
@@ -504,7 +574,7 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
 }
 
 /**
- * 🛡️ Deterministically resolves cross-class duplicate child documents across multiple Firestore classes.
+ * Deterministically resolves cross-class duplicate child documents across multiple Firestore classes.
  *
  * CRITICAL RULE (Part 2.3):
  * If the same child `id` / `cloudId` is found in two different `Osras/{syncKey}/children` collections:
@@ -517,7 +587,10 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
  * @param {Map<string, Array<object>>} classDocsBySyncKey - Map of syncKey -> array of cloud child docs
  * @returns {Promise<{ resolvedClassDocsMap: Map<string, Array<object>>, authoritativeClassByChildId: Map<string, string>, crossClassResolvedCount: number }>}
  */
-export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey) {
+export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey, options = {}) {
+    // EMERGENCY SAFETY: by default this only computes which class is authoritative (read-only).
+    // It writes tombstones to Firestore ONLY when an admin explicitly passes `writeToCloud: true`.
+    const writeToCloud = options?.writeToCloud === true;
     const copiesByChildId = new Map(); // cleanId -> Array<{ syncKey, docData }>
 
     for (const [syncKey, docsList] of classDocsBySyncKey.entries()) {
@@ -620,13 +693,13 @@ export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey)
                     updatedAt: now
                 };
 
-                if (navigator.onLine) {
+                if (writeToCloud && navigator.onLine) {
                     try {
                         const staleRef = doc(firestore, 'Osras', staleEntry.syncKey, 'children', childId);
                         const { _rawId, _docId, _collectionSyncKey, ...cleanTombstone } = tombstoneDoc;
                         await setDoc(staleRef, buildCloudChildDocument(cleanTombstone), { merge: true });
                     } catch (err) {
-                        console.warn(`⚠️ Failed to tombstone stale cross-class copy of ${childId} in ${staleEntry.syncKey}:`, err?.message);
+                        console.warn(` Failed to tombstone stale cross-class copy of ${childId} in ${staleEntry.syncKey}:`, err?.message);
                     }
                 }
             }
@@ -634,6 +707,7 @@ export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey)
 
         // If winner was enriched with a recovered profilePic from a stale copy, persist it to winner class
         if (
+            writeToCloud &&
             navigator.onLine &&
             isValidProfilePic(mergedWinnerDoc.profilePic) &&
             !isValidProfilePic(winnerEntry.docData.profilePic)
@@ -647,14 +721,14 @@ export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey)
     }
 
     if (crossClassResolvedCount > 0) {
-        console.log(`🛡️ [Cross-Class Dedup] Tombstoned ${crossClassResolvedCount} stale cross-class ghost copies.`);
+        console.log(` [Cross-Class Dedup] Tombstoned ${crossClassResolvedCount} stale cross-class ghost copies.`);
     }
 
     return { resolvedClassDocsMap, authoritativeClassByChildId, crossClassResolvedCount };
 }
 
 /**
- * 🎯 Strict Cloud-to-Local Reconciliation for a specific class (syncKey).
+ * Strict Cloud-to-Local Reconciliation for a specific class (syncKey).
  *
  * Guarantees:
  * 1. Only deduplicates true exact duplicates (same ID or same syncKey + 4-part name + non-empty phone).
@@ -696,12 +770,20 @@ export async function reconcileClassChildren(
         if (!rawChild || rawChild.id === '_placeholder' || rawChild.isPlaceholder) continue;
         const cleanId = String(ensureCleanChildId(rawChild.id, rawChild.gender));
         const { _rawId, _docId, _collectionSyncKey, ...cleanRaw } = rawChild;
+        const isArchivedOrDeleted = Boolean(
+            rawChild.isDeleted === true ||
+            rawChild.deleted === true ||
+            rawChild.mergedIntoCode ||
+            rawChild.mergedInto ||
+            String(rawChild.status || '').trim().toLowerCase() === 'deleted'
+        );
         const childData = {
             ...cleanRaw,
             id: cleanId,
             syncKey: targetClassKey,
             isDirty: false,
-            isDeleted: Boolean(rawChild.isDeleted),
+            isDeleted: isArchivedOrDeleted,
+            deleted: isArchivedOrDeleted,
             updatedAt: rawChild.updatedAt || now
         };
 
@@ -793,7 +875,10 @@ export async function reconcileClassChildren(
             if (existingLocal.isDeleted) {
                 const cloudRestoredAt = parseTimestampMs(cloudChild.restoredAt);
                 const localDeletedAt = Math.max(parseTimestampMs(existingLocal.deletedAt), parseTimestampMs(existingLocal.updatedAt));
-                if (cloudRestoredAt > localDeletedAt) {
+                if (cloudRestoredAt > localDeletedAt || isSystemOrAccidentalDelete(existingLocal)) {
+                    // Cloud is active and the local deletion was either explicitly reverted on cloud OR was an
+                    // automatic/system deletion (no servant name) → the ACTIVE cloud record wins. Never propagate
+                    // an automatic local deletion to the cloud.
                     const mergedRestored = mergeChildRecordsPreservingPhoto(cloudChild, existingLocal);
                     await db.children.put({
                         ...mergedRestored,
@@ -803,11 +888,13 @@ export async function reconcileClassChildren(
                         deletedAt: null,
                         deletedBy: null,
                         movedTo: null,
+                        mergedInto: null,
+                        archiveReason: null,
                         isDirty: false
                     });
                     updated++;
                 } else if (navigator.onLine) {
-                    // Push the local deletion tombstone back to cloud so the ghost record stops returning!
+                    // A named servant deleted this child on this device → push that explicit deletion to cloud.
                     try {
                         const tombstonePayload = {
                             ...mergeChildRecordsPreservingPhoto(existingLocal, cloudChild),
@@ -872,73 +959,28 @@ export async function reconcileClassChildren(
         }
     }
 
-    // 3. Inspect local children in Dexie claiming to belong to `targetClassKey`
-    const localChildrenInClass = await db.children.where('syncKey').equals(targetClassKey).toArray();
-    let localPurged = 0;
-
-    for (const localChild of localChildrenInClass) {
-        const localIdStr = String(localChild.id);
-        if (localChild.isDeleted || localChild.isDirty) continue;
-
-        // a. Strict Duplicate Safeguard (ONLY when 4-part name + non-empty phone match an existing cloud record in same class)
-        const strictLocalKey = buildStrictDuplicateKey(localChild, targetClassKey);
-        if (strictLocalKey && cloudStrictKeyMap.has(strictLocalKey)) {
-            const canonicalId = cloudStrictKeyMap.get(strictLocalKey);
-            if (localIdStr !== canonicalId) {
-                const canonicalCloud = canonicalCloudMap.get(canonicalId);
-                if (canonicalCloud && areStrictDuplicateChildren(localChild, canonicalCloud, targetClassKey)) {
-                    const mergedWinner = mergeChildRecordsPreservingPhoto(canonicalCloud, localChild);
-                    await db.children.put({
-                        ...mergedWinner,
-                        id: canonicalId,
-                        syncKey: targetClassKey,
-                        isDirty: false,
-                        isDeleted: false
-                    });
-                    if (navigator.onLine) {
-                        try {
-                            await deleteDoc(doc(firestore, 'Osras', targetClassKey, 'children', localIdStr));
-                        } catch (_) {}
-                    }
-                    await safePurgeLocalChild(localChild.id);
-                    purged++;
-                    localPurged++;
-                    continue;
+    // 3. Auto-Prune Ghost Local Dexie Records for this class (STRICTLY LOCAL DEXIE ONLY — ZERO FIRESTORE WRITES)
+    // Removes stale/orphaned non-dirty cached rows that no longer exist in Firestore for this class.
+    if (canonicalCloudMap.size > 0) {
+        try {
+            const localClassRows = await db.children.where('syncKey').equals(targetClassKey).toArray();
+            const ghostIdsToDelete = [];
+            for (const localRow of localClassRows) {
+                if (!localRow || localRow.isDirty === true || localRow.isDirty === 1) continue;
+                const localId = String(localRow.id || '').trim();
+                if (!localId || pushedChildrenIds.has(localId)) continue;
+                if (!cloudDocIds.has(localId)) {
+                    ghostIdsToDelete.push(localRow.id);
                 }
             }
-        }
-
-        // b. If local record is not in this class's cloud snapshot and wasn't just pushed:
-        const isInCloud = cloudDocIds.has(localIdStr);
-        const wasJustPushed = pushedChildrenIds.has(localChild.id) || pushedChildrenIds.has(localIdStr);
-
-        if (!isInCloud && !wasJustPushed) {
-            // Check if the child was moved to another class in multi-class sync
-            if (authoritativeClassByChildId && authoritativeClassByChildId.has(localIdStr)) {
-                const newClass = authoritativeClassByChildId.get(localIdStr);
-                if (newClass && newClass !== targetClassKey) {
-                    await db.children.update(localChild.id, {
-                        syncKey: newClass,
-                        isDirty: false
-                    });
-                    continue;
-                }
+            if (ghostIdsToDelete.length > 0) {
+                await db.children.bulkDelete(ghostIdsToDelete);
+                purged += ghostIdsToDelete.length;
+                console.log(`[Sync] Auto-pruned ${ghostIdsToDelete.length} ghost local Dexie rows in class ${targetClassKey}.`);
             }
-
-            // Soft-delete locally (preserving the record in Dexie for the Recovery Center instead of hard-destroying it!)
-            await db.children.update(localChild.id, {
-                isDeleted: true,
-                deletedAt: now,
-                deletedBy: 'حذف سحابي سابق (تلقائي)',
-                isDirty: false
-            });
-            purged++;
-            localPurged++;
+        } catch (pruneErr) {
+            console.warn(`[Sync] Ghost prune warning for class ${targetClassKey}:`, pruneErr?.message);
         }
-    }
-
-    if (localPurged > 0) {
-        console.log(`🧹 [Reconciliation] Marked ${localPurged} ghost/strict-duplicate local records in ${targetClassKey}`);
     }
 
     return { added, updated, purged };
@@ -947,6 +989,7 @@ export async function reconcileClassChildren(
 /**
  * Helper to push a single dirty child record to its strict `child.syncKey` in Firestore,
  * handling atomic class moves (`oldSyncKey -> newSyncKey`) and soft-delete tombstones (`isDeleted: true`).
+ * Automatically upgrades offline Base64 avatars to Cloudinary HTTPS URLs before encrypting into `payload`.
  *
  * @param {Object} child - Local child record from `db.children`
  * @param {string} fallbackSyncKey - Used ONLY if `child.syncKey` is completely empty
@@ -964,7 +1007,6 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
     const cleanId = String(ensureCleanChildId(child.id, child.gender));
     const docRef = doc(firestore, 'Osras', targetKey, 'children', cleanId);
 
-    // Check existing cloud record to protect profilePic if local photo is empty
     let existingCloudData = null;
     try {
         const snap = await getDoc(docRef);
@@ -973,7 +1015,13 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
         }
     } catch (_) {}
 
-    const protectedPic = resolveProtectedProfilePic(child, existingCloudData);
+    let protectedPic = resolveProtectedProfilePic(child, existingCloudData);
+    if (!child.isDeleted && protectedPic && protectedPic.startsWith('data:image/')) {
+        const upgraded = await upgradeDataUriToCloudinary(protectedPic);
+        if (upgraded.upgraded && upgraded.url) {
+            protectedPic = upgraded.url;
+        }
+    }
     const updatedTimestamp = parseTimestampMs(child.updatedAt) || now;
 
     // 1. Handle Soft Deletion Tombstone (Part 4.2)
@@ -1016,7 +1064,7 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
             const { _rawId, _docId, _collectionSyncKey, oldSyncKey: _o, ...cleanOldTombstone } = oldTombstone;
             await setDoc(oldDocRef, buildCloudChildDocument(cleanOldTombstone), { merge: true });
         } catch (moveErr) {
-            console.warn(`⚠️ Failed to write move tombstone in old class ${oldSyncKey}:`, moveErr?.message);
+            console.warn(` Failed to write move tombstone in old class ${oldSyncKey}:`, moveErr?.message);
         }
     }
 
@@ -1051,7 +1099,7 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
 }
 
 /**
- * 🔄 Atomically moves a child from `oldSyncKey` to `newSyncKey`:
+ * Atomically moves a child from `oldSyncKey` to `newSyncKey`:
  * - Writes the child to `Osras/${newSyncKey}/children/${docId}` with `syncKey: newSyncKey, updatedAt: Date.now()`
  * - Marks the old document in `Osras/${oldSyncKey}/children/${docId}` with `isDeleted: true, movedTo: newSyncKey, updatedAt: Date.now()`
  * - Updates local `db.children`, `db.attendance`, and `db.grades` immediately.
@@ -1126,7 +1174,7 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
                 }
             }
         } catch (err) {
-            console.warn('⚠️ [moveChildBetweenClasses] Offline or push deferred:', err?.message);
+            console.warn(' [moveChildBetweenClasses] Offline or push deferred:', err?.message);
         }
     }
 
@@ -1138,7 +1186,7 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
 }
 
 /**
- * 🗑️ Deterministic Soft-Delete with immediate cloud tombstone propagation (Part 4.2):
+ * Deterministic Soft-Delete with immediate cloud tombstone propagation (Part 4.2):
  * Sets `isDeleted: true, deletedAt: Date.now(), deletedBy: currentServantName, updatedAt: Date.now(), isDirty: true`
  * and immediately pushes to `Osras/${child.syncKey}/children/${docId}` in Firestore.
  *
@@ -1180,7 +1228,7 @@ export async function softDeleteChildWithSync(childId, servantName = '') {
         try {
             await pushSingleDirtyChildToCloud(tombstoneLocal, tombstoneLocal.syncKey);
         } catch (err) {
-            console.warn('⚠️ [softDeleteChildWithSync] Immediate cloud push deferred:', err?.message);
+            console.warn(' [softDeleteChildWithSync] Immediate cloud push deferred:', err?.message);
         }
     }
 
@@ -1188,7 +1236,7 @@ export async function softDeleteChildWithSync(childId, servantName = '') {
 }
 
 /**
- * ✏️ Deterministic Edit helper with photo protection and immediate cloud push (Part 4.1):
+ * Deterministic Edit helper with photo protection and immediate cloud push (Part 4.1):
  * Stamps `updatedAt: Date.now(), lastModifiedBy: currentServantName, isDirty: true`,
  * protects `profilePic`, handles class moves if `syncKey` changed, and immediately syncs to Firestore.
  *
@@ -1237,7 +1285,7 @@ export async function saveAndSyncChildEdit(childId, updatedFields = {}, servantN
         try {
             await pushSingleDirtyChildToCloud(updatedRecord, updatedRecord.syncKey);
         } catch (err) {
-            console.warn('⚠️ [saveAndSyncChildEdit] Immediate push deferred:', err?.message);
+            console.warn(' [saveAndSyncChildEdit] Immediate push deferred:', err?.message);
         }
     }
 
@@ -1246,7 +1294,7 @@ export async function saveAndSyncChildEdit(childId, updatedFields = {}, servantN
 
 const _performReconcileAllClassesWithCloud = async (osrasList = []) => {
     try {
-        console.log(`🔄 [Global Reconciliation] Starting reconciliation across ${osrasList.length} classes...`);
+        console.log(` [Global Reconciliation] Starting reconciliation across ${osrasList.length} classes...`);
         const pushedIds = new Set();
 
         // 1. Push any pending dirty records first strictly to their own `child.syncKey`
@@ -1282,7 +1330,7 @@ const _performReconcileAllClassesWithCloud = async (osrasList = []) => {
                     .filter(Boolean);
                 classDocsBySyncKey.set(cleanKey, cloudDocs);
             } catch (classErr) {
-                console.warn(`⚠️ [Reconciliation] Error fetching cloud children for ${cleanKey}:`, classErr?.message);
+                console.warn(` [Reconciliation] Error fetching cloud children for ${cleanKey}:`, classErr?.message);
             }
         }
 
@@ -1300,39 +1348,22 @@ const _performReconcileAllClassesWithCloud = async (osrasList = []) => {
                 const result = await reconcileClassChildren(syncKey, cloudDocs, pushedIds, authoritativeClassByChildId);
                 totalPurged += result.purged;
             } catch (recErr) {
-                console.warn(`⚠️ [Reconciliation] Error reconciling ${syncKey}:`, recErr?.message);
+                console.warn(` [Reconciliation] Error reconciling ${syncKey}:`, recErr?.message);
             }
         }
 
-        // 4. Normalize any local children whose syncKey was stored as an Arabic class name instead of syncKey code
-        if (validSyncKeys.size > 0) {
-            const allLocal = await db.children.toArray();
-            for (const c of allLocal) {
-                if (c.isDeleted) continue;
-                const currentKey = String(c.syncKey || '').trim();
-                if (!validSyncKeys.has(currentKey)) {
-                    const normalizedKey = normalizeToValidSyncKey(currentKey);
-                    if (normalizedKey && validSyncKeys.has(normalizedKey)) {
-                        await db.children.update(c.id, {
-                            syncKey: normalizedKey,
-                            isDirty: true,
-                            updatedAt: Date.now()
-                        });
-                    }
-                }
-            }
-        }
+        // 4. PRINT-SHOP FREEZE: Silent syncKey auto-rewriting is permanently disabled.
 
-        console.log(`✅ [Global Reconciliation] Finished. Resolved ${totalPurged} stale/duplicate records.`);
+        console.log(`[Global Reconciliation] Finished. Resolved ${totalPurged} stale/duplicate records.`);
         return { success: true, totalPurged };
     } catch (err) {
-        console.error('❌ [Global Reconciliation] Error:', err);
+        console.error(' [Global Reconciliation] Error:', err);
         return { success: false, error: err.message };
     }
 };
 
 /**
- * 👑 Reconciles the local Dexie database across all registered classes (Osras).
+ * Reconciles the local Dexie database across all registered classes (Osras).
  * Called by MasterDashboard and syncDataWithCloud when running full admin sync.
  * Guarded by activeReconcilePromise mutex.
  * 
@@ -1343,38 +1374,49 @@ export async function reconcileAllClassesWithCloud(osrasList = []) {
     if (!navigator.onLine) return { success: false, totalPurged: 0 };
 
     if (activeReconcilePromise) {
-        console.log("ℹ️ [Reconciliation] Global reconciliation already in progress, awaiting existing promise...");
+        console.log(" [Reconciliation] Global reconciliation already in progress, awaiting existing promise...");
         return activeReconcilePromise;
     }
+    if (backgroundJobsStillRunning.reconcile) {
+        return { success: false, totalPurged: 0, stillRunningInBackground: true };
+    }
 
-    activeReconcilePromise = (async () => {
+    const lockPromise = (async () => {
         try {
-            return await _performReconcileAllClassesWithCloud(osrasList);
+            return await runJobWithSafetyTimeout(
+                'reconcile',
+                () => _performReconcileAllClassesWithCloud(osrasList),
+                { success: false, totalPurged: 0, timedOut: true }
+            );
+        } catch (err) {
+            console.error(' [Reconciliation] Unexpected error:', err);
+            return { success: false, totalPurged: 0, error: err?.message };
         } finally {
-            activeReconcilePromise = null;
+            if (activeReconcilePromise === lockPromise) activeReconcilePromise = null;
         }
     })();
+    activeReconcilePromise = lockPromise;
 
-    return activeReconcilePromise;
+    return lockPromise;
 }
 
 const _syncDataWithCloud = async () => {
     try {
-        // 🔐 1. هنجيب مفتاح الكلاود 
+        // 1. هنجيب مفتاح الكلاود
         const currentSyncKey = localStorage.getItem('currentSyncKey');
 
         if (!currentSyncKey) {
-            return { success: false, message: "❌ غير مصرح! برجاء تسجيل الدخول بمفتاح الكلاود الخاص بأسرتك أولاً." };
+            return { success: false, message: " غير مصرح! برجاء تسجيل الدخول بمفتاح الكلاود الخاص بأسرتك أولاً." };
         }
 
-        // 🧹 Ensure all records locally and on cloud adhere to clean structured ID format before sync
+        // Ensure all records locally and on cloud adhere to clean structured ID format before sync
         try {
             await runIdMigration();
         } catch (migErr) {
-            console.warn('⚠️ [Sync] Pre-sync ID migration warning:', migErr);
+            console.warn(' [Sync] Pre-sync ID migration warning:', migErr);
         }
 
-        // 🌟 تفاصيل العمليات (Detailed Logs)
+        // تفاصيل العمليات (Detailed Logs)
         let pushLog = { children: [], attendance: [], events: [], grades: [], exams: [] };
         let pullLog = { 
             childrenAdded: [], childrenUpdated: [], 
@@ -1397,7 +1439,7 @@ const _syncDataWithCloud = async () => {
         const isAdmin = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE' || currentServantObj.role === 'كاهن' || currentServantObj.role === 'أدمن مساعد' || currentServantObj.role === 'Super Admin';
         const isStageAdmin = currentSyncKey === 'STAGE_ADMIN' || currentServantObj.role === 'أمين مرحلة';
 
-        // 🌟 2. سحب إعدادات الكنيسة والخدام (System Settings) - FORCE FROM SERVER
+        // 2. سحب إعدادات الكنيسة والخدام (System Settings) - FORCE FROM SERVER
         const settingsRef = doc(firestore, 'System', 'mainConfig');
         let settingsSnap;
         try {
@@ -1415,7 +1457,7 @@ const _syncDataWithCloud = async () => {
                 activeOsrasList = (cloudSettings.services || []).flatMap(s => s.osras || []).filter(o => o.syncKey);
             }
             
-            // 🚨 SESSION VALIDATION: AUTO-LOGOUT DELETED USERS
+            // SESSION VALIDATION: AUTO-LOGOUT DELETED USERS
             const currentServantStr = localStorage.getItem('currentServant');
             
             if (currentServantStr && currentSyncKey && currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE') {
@@ -1430,7 +1472,7 @@ const _syncDataWithCloud = async () => {
                     });
                     
                     if (!isStillExists) {
-                        console.warn("🔴 User deleted from cloud. Forcing auto-logout.");
+                        console.warn(" User deleted from cloud. Forcing auto-logout.");
                         localStorage.removeItem('currentServant');
                         localStorage.removeItem('currentSyncKey');
                         localStorage.removeItem('userPhone');
@@ -1458,10 +1500,14 @@ const _syncDataWithCloud = async () => {
                     localStorage.setItem('appSettings', JSON.stringify(mergedSettings));
                     settingsUpdated = true;
 
+                    // Preserve any unsynced offline servant edits in db.servants (never blindly clear!)
                     try {
-                        await db.servants.clear();
+                        const dirtyServants = await db.servants.filter(s => s.isDirty).toArray();
+                        if (dirtyServants.length === 0) {
+                            await db.servants.clear();
+                        }
                     } catch (e) {
-                        console.warn('Failed to clear legacy db.servants', e);
+                        console.warn('Servants cache refresh note:', e);
                     }
                 }
             }
@@ -1477,7 +1523,7 @@ const _syncDataWithCloud = async () => {
         const localExams = (await db.exams.toArray()) || [];
         const localGrades = (await db.grades.toArray()) || [];
 
-        // 🚀🚀🚀 PHASE 1: الرفع للسحابة أولاً (PUSH FIRST) 🚀🚀🚀
+        // PHASE 1: الرفع للسحابة أولاً (PUSH FIRST)
         // CRITICAL (Part 2.2): Every child MUST be pushed strictly to `Osras/${child.syncKey}/children/${docId}`.
         // NEVER push a child to the caller's `currentSyncKey` if `child.syncKey` is different!
 
@@ -1494,7 +1540,7 @@ const _syncDataWithCloud = async () => {
                 if (!res.pushed) continue;
 
                 if (child.isDeleted) {
-                    pushLog.children.push(`🗑️${(child.name || '').split(' ')[0]}`);
+                    pushLog.children.push(`${(child.name || '').split('')[0]}`);
                 } else {
                     pushLog.children.push((child.name || '').split(' ')[0]);
                 }
@@ -1505,7 +1551,7 @@ const _syncDataWithCloud = async () => {
             console.error('Error syncing children push:', e);
         }
 
-        // 1b. رفع الغياب (Strictly use record.syncKey first!)
+        // 1b. رفع الغياب (Strictly use record.syncKey first & support multi-session sessionId!)
         try {
             for (const record of localAttendance) {
                 if (!record.isDirty) continue;
@@ -1513,18 +1559,28 @@ const _syncDataWithCloud = async () => {
                 const targetKey = record.syncKey || ((currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN') ? currentSyncKey : '');
                 if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
 
-                const docId = `${record.date}_${record.childId}_${record.type}`;
+                const sessionToken = String(record.sessionId || record.sessionKey || record.type);
+                const docId = `${record.date}_${record.childId}_${sessionToken}`;
                 const docRef = doc(firestore, 'Osras', targetKey, 'attendance', docId);
 
                 if (record.isDeleted) {
                     try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
                     await db.attendance.delete(record.id);
-                    pushLog.attendance.push(`🗑️${record.date}`);
+                    pushLog.attendance.push(record.date);
                     pushedAttendanceIds.add(docId);
                     continue;
                 }
 
-                const encryptedPayload = encryptData(cleanData({ ...record, syncKey: targetKey, isDirty: false, isDeleted: false, updatedAt: now }));
+                const encryptedPayload = encryptData(cleanData({
+                    ...record,
+                    sessionId: sessionToken,
+                    sessionKey: sessionToken,
+                    status: record.status || 'present',
+                    syncKey: targetKey,
+                    isDirty: false,
+                    isDeleted: false,
+                    updatedAt: now
+                }));
                 await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
                 await db.attendance.update(record.id, { isDirty: false, updatedAt: now });
                 pushLog.attendance.push(record.date);
@@ -1548,7 +1604,7 @@ const _syncDataWithCloud = async () => {
                 if (event.isDeleted) {
                     try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
                     await db.events.delete(event.id);
-                    pushLog.events.push(`🗑️${event.title || event.id}`);
+                    pushLog.events.push(`${event.title || event.id}`);
                     pushedEventsIds.add(event.id);
                     continue;
                 }
@@ -1577,7 +1633,7 @@ const _syncDataWithCloud = async () => {
                 if (exam.isDeleted) {
                     try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
                     await db.exams.delete(exam.id);
-                    pushLog.exams.push(`🗑️${exam.examName || exam.id}`);
+                    pushLog.exams.push(`${exam.examName || exam.id}`);
                     pushedExamIds.add(examFirebaseId);
                     continue;
                 }
@@ -1615,7 +1671,7 @@ const _syncDataWithCloud = async () => {
                 if (grade.isDeleted) {
                     try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
                     await db.grades.delete(grade.id);
-                    pushLog.grades.push(`🗑️${gradeKey}`);
+                    pushLog.grades.push(`${gradeKey}`);
                     pushedGradeKeys.add(gradeKey);
                     continue;
                 }
@@ -1640,7 +1696,7 @@ const _syncDataWithCloud = async () => {
             console.error('Error syncing grades push:', e);
         }
 
-        // 🌟🌟🌟 PHASE 2: السحب والمطابقة الصارمة (PULL & STRICT RECONCILIATION) 🌟🌟🌟
+        // PHASE 2: السحب والمطابقة الصارمة (PULL & STRICT RECONCILIATION)
 
         // 2a. تحديد نطاق الفصول المطلوب مزامنتها
         let classesToSync = [];
@@ -1690,23 +1746,32 @@ const _syncDataWithCloud = async () => {
             }
         }
 
-        // 2c. Normalize any local children whose syncKey was stored as an Arabic class name instead of syncKey code
-        if (classesToSync.length > 0) {
-            const validKeySet = new Set(classesToSync.map(String));
-            const allLocal = await db.children.toArray();
-            for (const c of allLocal) {
-                if (c.isDeleted) continue;
-                const sKey = String(c.syncKey || '').trim();
-                if (!validKeySet.has(sKey)) {
-                    const normKey = normalizeToValidSyncKey(sKey);
-                    if (normKey && normKey !== sKey) {
-                        await db.children.update(c.id, { syncKey: normKey, isDirty: true, updatedAt: Date.now() });
+        // 2c. Auto-Prune Orphaned Local Dexie Records belonging to unconfigured / legacy dead syncKeys
+        // STRICTLY LOCAL DEXIE ONLY — NEVER deletes dirty unsynced records and NEVER writes to Firestore!
+        try {
+            const configuredSyncKeys = extractConfiguredSyncKeySet(activeOsrasList.length > 0 ? activeOsrasList : null);
+            if (configuredSyncKeys.size > 0 && resolvedClassDocsMap.size > 0) {
+                const allLocalRows = await db.children.toArray();
+                const orphanIdsToPrune = [];
+                for (const row of allLocalRows) {
+                    if (!row || row.isDirty === true || row.isDirty === 1) continue;
+                    const rowId = String(row.id || '').trim();
+                    if (rowId && pushedChildrenIds.has(rowId)) continue;
+                    const rowKey = String(row.syncKey || '').trim();
+                    if (!rowKey || !configuredSyncKeys.has(rowKey)) {
+                        orphanIdsToPrune.push(row.id);
                     }
                 }
+                if (orphanIdsToPrune.length > 0) {
+                    await db.children.bulkDelete(orphanIdsToPrune);
+                    console.log(`[Sync] Auto-pruned ${orphanIdsToPrune.length} orphaned local Dexie rows from unconfigured classes.`);
+                }
             }
+        } catch (orphanPruneErr) {
+            console.warn('[Sync] Orphan local Dexie prune warning:', orphanPruneErr?.message);
         }
 
-        // 2d. سحب الغياب مع مطابقة صارمة ومنع التكرار (Attendance Pull & Strict Reconciliation)
+        // 2d. سحب الغياب مع مطابقة صارمة ومنع التكرار ودعم تعدد الجلسات (Multi-Session Attendance Pull)
         let cloudAttendance = [];
         if (isAdmin && (currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE')) {
             const attSnap = await getDocs(collectionGroup(firestore, 'attendance'));
@@ -1723,7 +1788,8 @@ const _syncDataWithCloud = async () => {
         const cloudAttByKey = new Map();
         for (const cAtt of cloudAttendance) {
             if (!cAtt.date || !cAtt.childId || !cAtt.type) continue;
-            const compositeKey = `${cAtt.date}_${cAtt.childId}_${cAtt.type}`;
+            const sessToken = String(cAtt.sessionId || cAtt.sessionKey || cAtt.type);
+            const compositeKey = `${cAtt.date}_${cAtt.childId}_${sessToken}`;
             cloudAttendanceKeys.add(compositeKey);
             const existing = cloudAttByKey.get(compositeKey);
             if (!existing || parseTimestampMs(cAtt.updatedAt) > parseTimestampMs(existing.updatedAt)) {
@@ -1734,12 +1800,13 @@ const _syncDataWithCloud = async () => {
         const localAttList = await db.attendance.toArray();
         const localAttByKey = new Map();
         for (const la of localAttList) {
-            const key = `${la.date}_${la.childId}_${la.type}`;
+            const sessToken = String(la.sessionId || la.sessionKey || la.type);
+            const key = `${la.date}_${la.childId}_${sessToken}`;
             if (!localAttByKey.has(key)) localAttByKey.set(key, []);
             localAttByKey.get(key).push(la);
         }
 
-        // 🛡️ Phase 1: Deduplicate local attendance — only keep one record per composite key
+        // Phase 1: Deduplicate local attendance — only keep one record per composite session key
         for (const [key, records] of localAttByKey.entries()) {
             if (records.length <= 1) continue;
             records.sort((a, b) => {
@@ -1752,27 +1819,49 @@ const _syncDataWithCloud = async () => {
             localAttByKey.set(key, [records[0]]);
         }
 
-        // 🛡️ Phase 2: Pull cloud records not present locally, or update existing ones
+        // Phase 2: Pull cloud records not present locally, or update existing ones (fix _collectionSyncKey bug!)
         for (const [compositeKey, cAtt] of cloudAttByKey.entries()) {
             if (pushedAttendanceIds.has(compositeKey)) continue;
 
+            const parentSyncKey = cAtt._collectionSyncKey;
+            const sessToken = String(cAtt.sessionId || cAtt.sessionKey || cAtt.type);
             const localMatches = localAttByKey.get(compositeKey);
             if (!localMatches || localMatches.length === 0) {
                 const { id: _id, _rawId, _docId, _collectionSyncKey, ...dataToInsert } = cAtt;
-                const syncKeyToSave = dataToInsert.syncKey || dataToInsert._collectionSyncKey || currentSyncKey;
-                await db.attendance.add({ ...dataToInsert, syncKey: String(syncKeyToSave), isDirty: false, isDeleted: false, updatedAt: cAtt.updatedAt || now });
+                const syncKeyToSave = parentSyncKey || dataToInsert.syncKey || (!['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(currentSyncKey) ? currentSyncKey : '');
+                if (!syncKeyToSave) continue;
+                await db.attendance.add({
+                    ...dataToInsert,
+                    sessionId: sessToken,
+                    sessionKey: sessToken,
+                    status: dataToInsert.status || 'present',
+                    syncKey: String(syncKeyToSave),
+                    isDirty: false,
+                    isDeleted: false,
+                    updatedAt: cAtt.updatedAt || now
+                });
                 pullLog.attendanceAdded.push(`${cAtt.childId}(${cAtt.date.slice(5)})`);
             } else {
                 const local = localMatches[0];
                 if (!local.isDirty && parseTimestampMs(cAtt.updatedAt) > parseTimestampMs(local.updatedAt)) {
-                    const { _rawId, _docId, _collectionSyncKey, ...cleanAtt } = cAtt;
-                    const syncKeyToSave = cleanAtt.syncKey || local.syncKey || currentSyncKey;
-                    await db.attendance.update(local.id, { ...cleanAtt, id: local.id, syncKey: String(syncKeyToSave), isDirty: false, isDeleted: false, updatedAt: cAtt.updatedAt || now });
+                    const { id: _id, _rawId, _docId, _collectionSyncKey, ...cleanAtt } = cAtt;
+                    const syncKeyToSave = parentSyncKey || cleanAtt.syncKey || local.syncKey;
+                    await db.attendance.update(local.id, {
+                        ...cleanAtt,
+                        id: local.id,
+                        sessionId: sessToken,
+                        sessionKey: sessToken,
+                        status: cleanAtt.status || 'present',
+                        syncKey: String(syncKeyToSave),
+                        isDirty: false,
+                        isDeleted: false,
+                        updatedAt: cAtt.updatedAt || now
+                    });
                 }
             }
         }
 
-        // 🛡️ Phase 3: Purge deleted local attendance records & cloud-deleted attendance
+        // Phase 3: Purge deleted local attendance records & cloud-deleted attendance
         const syncKeySet = new Set(classesToSync.map(String));
         for (const [key, records] of localAttByKey.entries()) {
             for (const rec of records) {
@@ -1971,43 +2060,43 @@ const _syncDataWithCloud = async () => {
             }
         }
 
-        // 🕐 تحديث آخر وقت مزامنة
+        // تحديث آخر وقت مزامنة
         localStorage.setItem('lastSyncTime', now);
 
-        // 🌟 بناء رسالة التقرير المفصلة والنهائية
+        // بناء رسالة التقرير المفصلة والنهائية
         let finalMessage = isAdmin
-            ? "👑 تمت المزامنة المركزية والمطابقة بنجاح!\n\n"
-            : "☁️ تمت المزامنة لأسرتك بنجاح!\n\n";
+            ? " تمت المزامنة المركزية والمطابقة بنجاح!\n\n"
+            : " تمت المزامنة لأسرتك بنجاح!\n\n";
 
-        if (settingsUpdated) finalMessage += "⚙️ تم سحب تحديثات الهيكل المركزي.\n\n";
+        if (settingsUpdated) finalMessage += " تم سحب تحديثات الهيكل المركزي.\n\n";
 
         const hasPush = (pushLog.children?.length || 0) > 0 || (pushLog.attendance?.length || 0) > 0 || (pushLog.events?.length || 0) > 0 || (pushLog.grades?.length || 0) > 0 || (pushLog.exams?.length || 0) > 0;
         if (hasPush) {
-            finalMessage += `⬆️ تم الرفع للسحابة:\n`;
-            if ((pushLog.children?.length || 0) > 0) finalMessage += `👦 مخدومين (${(pushLog.children?.length || 0)}): ${formatDetailedList(pushLog.children)}\n`;
-            if ((pushLog.attendance?.length || 0) > 0) finalMessage += `📅 غياب (${(pushLog.attendance?.length || 0)}): ${formatDetailedList(pushLog.attendance)}\n`;
-            if ((pushLog.events?.length || 0) > 0) finalMessage += `🏕️ أحداث (${(pushLog.events?.length || 0)}): ${formatDetailedList(pushLog.events)}\n`;
-            if ((pushLog.exams?.length || 0) > 0) finalMessage += `📝 امتحانات (${(pushLog.exams?.length || 0)}): ${formatDetailedList(pushLog.exams)}\n`;
-            if ((pushLog.grades?.length || 0) > 0) finalMessage += `🎓 درجات (${(pushLog.grades?.length || 0)}): ${formatDetailedList(pushLog.grades)}\n`;
+            finalMessage += ` تم الرفع للسحابة:\n`;
+            if ((pushLog.children?.length || 0) > 0) finalMessage += ` مخدومين (${(pushLog.children?.length || 0)}): ${formatDetailedList(pushLog.children)}\n`;
+            if ((pushLog.attendance?.length || 0) > 0) finalMessage += ` غياب (${(pushLog.attendance?.length || 0)}): ${formatDetailedList(pushLog.attendance)}\n`;
+            if ((pushLog.events?.length || 0) > 0) finalMessage += ` أحداث (${(pushLog.events?.length || 0)}): ${formatDetailedList(pushLog.events)}\n`;
+            if ((pushLog.exams?.length || 0) > 0) finalMessage += ` امتحانات (${(pushLog.exams?.length || 0)}): ${formatDetailedList(pushLog.exams)}\n`;
+            if ((pushLog.grades?.length || 0) > 0) finalMessage += ` درجات (${(pushLog.grades?.length || 0)}): ${formatDetailedList(pushLog.grades)}\n`;
             finalMessage += `\n`;
         }
 
         const hasPull = (pullLog.childrenAdded?.length || 0) > 0 || (pullLog.childrenUpdated?.length || 0) > 0 || (pullLog.attendanceAdded?.length || 0) > 0 || (pullLog.eventsAdded?.length || 0) > 0 || (pullLog.eventsUpdated?.length || 0) > 0 || (pullLog.gradesAdded?.length || 0) > 0 || (pullLog.gradesUpdated?.length || 0) > 0 || (pullLog.examsAdded?.length || 0) > 0 || (pullLog.examsUpdated?.length || 0) > 0;
         if (hasPull) {
-            finalMessage += `⬇️ تم الاستقبال والتحديث من السحابة:\n`;
-            if ((pullLog.childrenAdded?.length || 0) > 0) finalMessage += `➕ فصول ومخدومين (${(pullLog.childrenAdded?.length || 0)}): ${formatDetailedList(pullLog.childrenAdded)}\n`;
-            if ((pullLog.childrenUpdated?.length || 0) > 0) finalMessage += `🔄 تحديث مخدومين (${(pullLog.childrenUpdated?.length || 0)}): ${formatDetailedList(pullLog.childrenUpdated)}\n`;
-            if ((pullLog.attendanceAdded?.length || 0) > 0) finalMessage += `➕ غياب مسجل (${(pullLog.attendanceAdded?.length || 0)}): ${formatDetailedList(pullLog.attendanceAdded)}\n`;
-            if ((pullLog.eventsAdded?.length || 0) > 0) finalMessage += `➕ رحلات جديدة (${(pullLog.eventsAdded?.length || 0)}): ${formatDetailedList(pullLog.eventsAdded)}\n`;
-            if ((pullLog.eventsUpdated?.length || 0) > 0) finalMessage += `🔄 تحديث رحلات (${(pullLog.eventsUpdated?.length || 0)}): ${formatDetailedList(pullLog.eventsUpdated)}\n`;
-            if ((pullLog.examsAdded?.length || 0) > 0) finalMessage += `➕ امتحانات جديدة (${(pullLog.examsAdded?.length || 0)}): ${formatDetailedList(pullLog.examsAdded)}\n`;
-            if ((pullLog.examsUpdated?.length || 0) > 0) finalMessage += `🔄 تحديث امتحانات (${(pullLog.examsUpdated?.length || 0)}): ${formatDetailedList(pullLog.examsUpdated)}\n`;
-            if ((pullLog.gradesAdded?.length || 0) > 0) finalMessage += `➕ درجات جديدة (${(pullLog.gradesAdded?.length || 0)}): ${formatDetailedList(pullLog.gradesAdded)}\n`;
-            if ((pullLog.gradesUpdated?.length || 0) > 0) finalMessage += `🔄 تحديث درجات (${(pullLog.gradesUpdated?.length || 0)}): ${formatDetailedList(pullLog.gradesUpdated)}\n`;
+            finalMessage += ` تم الاستقبال والتحديث من السحابة:\n`;
+            if ((pullLog.childrenAdded?.length || 0) > 0) finalMessage += ` فصول ومخدومين (${(pullLog.childrenAdded?.length || 0)}): ${formatDetailedList(pullLog.childrenAdded)}\n`;
+            if ((pullLog.childrenUpdated?.length || 0) > 0) finalMessage += ` تحديث مخدومين (${(pullLog.childrenUpdated?.length || 0)}): ${formatDetailedList(pullLog.childrenUpdated)}\n`;
+            if ((pullLog.attendanceAdded?.length || 0) > 0) finalMessage += ` غياب مسجل (${(pullLog.attendanceAdded?.length || 0)}): ${formatDetailedList(pullLog.attendanceAdded)}\n`;
+            if ((pullLog.eventsAdded?.length || 0) > 0) finalMessage += ` رحلات جديدة (${(pullLog.eventsAdded?.length || 0)}): ${formatDetailedList(pullLog.eventsAdded)}\n`;
+            if ((pullLog.eventsUpdated?.length || 0) > 0) finalMessage += ` تحديث رحلات (${(pullLog.eventsUpdated?.length || 0)}): ${formatDetailedList(pullLog.eventsUpdated)}\n`;
+            if ((pullLog.examsAdded?.length || 0) > 0) finalMessage += ` امتحانات جديدة (${(pullLog.examsAdded?.length || 0)}): ${formatDetailedList(pullLog.examsAdded)}\n`;
+            if ((pullLog.examsUpdated?.length || 0) > 0) finalMessage += ` تحديث امتحانات (${(pullLog.examsUpdated?.length || 0)}): ${formatDetailedList(pullLog.examsUpdated)}\n`;
+            if ((pullLog.gradesAdded?.length || 0) > 0) finalMessage += ` درجات جديدة (${(pullLog.gradesAdded?.length || 0)}): ${formatDetailedList(pullLog.gradesAdded)}\n`;
+            if ((pullLog.gradesUpdated?.length || 0) > 0) finalMessage += ` تحديث درجات (${(pullLog.gradesUpdated?.length || 0)}): ${formatDetailedList(pullLog.gradesUpdated)}\n`;
         }
 
         if (!hasPush && !hasPull && !settingsUpdated) {
-            finalMessage = "✅ المزامنة تمت، جميع البيانات مطابقة للسحابة ومحدثة بالفعل.";
+            finalMessage = " المزامنة تمت، جميع البيانات مطابقة للسحابة ومحدثة بالفعل.";
         }
 
         return { success: true, message: finalMessage };
@@ -2019,7 +2108,7 @@ const _syncDataWithCloud = async () => {
 
 const _performSyncDataWithCloud = async (retryCount = 0) => {
     if (!navigator.onLine) {
-        return { success: false, message: "⚠️ لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
+        return { success: false, message: " لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
     }
 
     if (retryCount === 0) {
@@ -2046,11 +2135,11 @@ const _performSyncDataWithCloud = async (retryCount = 0) => {
     } catch (error) {
         if (error.message === "NETWORK_TIMEOUT") {
             if (retryCount < 1) {
-                console.log("⏱️ Sync timeout. Retrying gracefully...");
+                console.log(" Sync timeout. Retrying gracefully...");
                 return await _performSyncDataWithCloud(retryCount + 1);
             }
             window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
-            return { success: false, message: "⏱️ انتهت مهلة الاتصال بالإنترنت أثناء الرفع. الرجاء التأكد من استقرار الشبكة." };
+            return { success: false, message: " انتهت مهلة الاتصال بالإنترنت أثناء الرفع. الرجاء التأكد من استقرار الشبكة." };
         }
         window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
         return { success: false, message: `حصلت مشكلة: ${error.message}` };
@@ -2063,27 +2152,38 @@ const _performSyncDataWithCloud = async (retryCount = 0) => {
  */
 export const syncDataWithCloud = async (retryCount = 0) => {
     if (!navigator.onLine) {
-        return { success: false, message: "⚠️ لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
+        return { success: false, message: " لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
     }
 
     if (activeSyncPromise) {
-        console.log("ℹ️ [Sync] Sync already in progress, awaiting active sync promise...");
+        console.log(" [Sync] Sync already in progress, awaiting active sync promise...");
         return activeSyncPromise;
     }
+    if (backgroundJobsStillRunning.sync) {
+        return { success: false, stillRunningInBackground: true, message: " المزامنة السابقة ما زالت تكمل في الخلفية." };
+    }
 
-    activeSyncPromise = (async () => {
+    const lockPromise = (async () => {
         try {
-            return await _performSyncDataWithCloud(retryCount);
+            return await runJobWithSafetyTimeout(
+                'sync',
+                () => _performSyncDataWithCloud(retryCount),
+                { success: false, timedOut: true, message: " المزامنة مستمرة في الخلفية (تجاوزت 12 ثانية)." }
+            );
+        } catch (err) {
+            console.error(' [Sync] Unexpected error:', err);
+            return { success: false, message: `حصلت مشكلة: ${err?.message || ''}` };
         } finally {
-            activeSyncPromise = null;
+            if (activeSyncPromise === lockPromise) activeSyncPromise = null;
         }
     })();
+    activeSyncPromise = lockPromise;
 
-    return activeSyncPromise;
+    return lockPromise;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 🛡️ PART 5: DATA AUDIT & RECOVERY CENTER (فحص واستعادة بيانات الفصول والصور)
+// PART 5: DATA AUDIT & RECOVERY CENTER (فحص واستعادة بيانات الفصول والصور)
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
@@ -2171,7 +2271,7 @@ export async function scanDataIntegrityAndRecovery(osrasListInput = [], appSetti
                     });
                 }
             } catch (err) {
-                console.warn(`⚠️ [Audit Scan] Error scanning Osras/${sKey}/children:`, err?.message);
+                console.warn(` [Audit Scan] Error scanning Osras/${sKey}/children:`, err?.message);
             }
         }));
     }
@@ -2430,7 +2530,7 @@ export async function resolveCrossClassConflictChoice(conflictItem, chosenSyncKe
                     { merge: true }
                 );
             } catch (err) {
-                console.warn(`⚠️ Failed to tombstone copy in ${copy.syncKey}:`, err?.message);
+                console.warn(` Failed to tombstone copy in ${copy.syncKey}:`, err?.message);
             }
         }
     }
@@ -2495,7 +2595,7 @@ export async function restoreDeletedOrOrphanChild(recoveryItem, targetSyncKeyOve
                 { merge: true }
             );
         } catch (err) {
-            console.warn(`⚠️ [restoreDeletedOrOrphanChild] Cloud write error for ${childId}:`, err?.message);
+            console.warn(` [restoreDeletedOrOrphanChild] Cloud write error for ${childId}:`, err?.message);
             await db.children.update(childId, { isDirty: true });
         }
     }
@@ -2567,7 +2667,7 @@ export async function recoverMissingPhotosFromSnapshots(photoRecoveryItems = [])
                     { merge: true }
                 );
             } catch (err) {
-                console.warn(`⚠️ [recoverMissingPhotos] Cloud update failed for ${childId}:`, err?.message);
+                console.warn(` [recoverMissingPhotos] Cloud update failed for ${childId}:`, err?.message);
                 await db.children.update(childId, { isDirty: true });
             }
         }
@@ -2643,7 +2743,7 @@ export async function forceCleanMasterSync(osrasListInput = []) {
             await db.children.put(cleanRec);
             if (!cleanRec.isDeleted) pushedCount++;
         } catch (err) {
-            console.warn(`⚠️ [forceCleanMasterSync] Failed pushing ${cleanId} to ${normKey}:`, err?.message);
+            console.warn(` [forceCleanMasterSync] Failed pushing ${cleanId} to ${normKey}:`, err?.message);
         }
     }
 
@@ -2661,4 +2761,308 @@ export async function forceCleanMasterSync(osrasListInput = []) {
         resolvedCrossClass,
         recoveredPhotos
     };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EMERGENCY ROLLBACK: استرجاع كل المخدومين والبيانات فوراً (إلغاء الحذف الخاطئ)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export const EMERGENCY_RESTORE_FLAG_KEY = 'kenonia_emergency_restore_v1_done';
+
+const INTERNAL_CHILD_FIELDS = ['_rawId', '_docId', '_collectionSyncKey'];
+
+function stripInternalChildFields(record) {
+    const cleaned = { ...record };
+    for (const f of INTERNAL_CHILD_FIELDS) delete cleaned[f];
+    return cleaned;
+}
+
+/**
+ * Restores EVERY falsely soft-deleted child across all configured classes (Firestore + local Dexie).
+ *
+ * Rules:
+ * - Every record with `isDeleted === true` is restored (`isDeleted: false, deletedAt: null, deletedBy: null,
+ *   archiveReason: null, mergedInto: null`), UNLESS it is a genuine move tombstone: the same child is
+ *   confirmed ACTIVE in another class (its `movedTo` target, or any other class) — in that case the child is
+ *   already visible there and restoring the old copy would duplicate him in two classes.
+ * - The child's original `id` / document id is kept 100% intact, so all attendance in `db.attendance` and
+ *   `Osras/{syncKey}/attendance` reconnects automatically. Photos are always preserved.
+ * - Finally pulls all ACTIVE children from every class cleanly into `db.children` so class counts recover.
+ *
+ * Runs under its own lock (no 12s cap, since it must finish), and never calls sync/reconcile.
+ *
+ * @param {Object} [options]
+ * @param {Array<Object>} [options.osrasList]
+ * @param {Function} [options.onProgress] - ({ stage, current, total, label })
+ * @returns {Promise<{ success: boolean, restoredCloud: number, restoredLocal: number, pulledActive: number,
+ *   skippedConfirmedMoves: number, scannedClasses: number, failedClasses: string[], message?: string }>}
+ */
+export async function restoreAllHiddenChildren(options = {}) {
+    if (activeRestorePromise) return activeRestorePromise;
+
+    const lockPromise = (async () => {
+        try {
+            return await _performRestoreAllHiddenChildren(options);
+        } catch (err) {
+            console.error(' [EmergencyRestore] Failed:', err);
+            return {
+                success: false,
+                restoredCloud: 0,
+                restoredLocal: 0,
+                pulledActive: 0,
+                skippedConfirmedMoves: 0,
+                scannedClasses: 0,
+                failedClasses: [],
+                message: err?.message || String(err)
+            };
+        } finally {
+            if (activeRestorePromise === lockPromise) activeRestorePromise = null;
+        }
+    })();
+    activeRestorePromise = lockPromise;
+    return lockPromise;
+}
+
+async function _performRestoreAllHiddenChildren({ osrasList = [], onProgress = null } = {}) {
+    const report = (stage, current, total, label = '') => {
+        if (typeof onProgress === 'function') {
+            try { onProgress({ stage, current, total, label }); } catch (_) {}
+        }
+    };
+
+    const now = Date.now();
+    const modifier = getCurrentServantModificationName();
+    const failedClasses = [];
+
+    // 1. Resolve the full list of classes (prefer fresh System/mainConfig from server)
+    let allOsras = Array.isArray(osrasList) && osrasList.length > 0 ? osrasList : [];
+    if (navigator.onLine) {
+        try {
+            const settingsRef = doc(firestore, 'System', 'mainConfig');
+            let snap;
+            try { snap = await getDocFromServer(settingsRef); } catch (_) { snap = await getDoc(settingsRef); }
+            if (snap?.exists()) {
+                const fromCloud = getAllConfiguredOsras(snap.data());
+                if (fromCloud.length > 0) allOsras = fromCloud;
+            }
+        } catch (_) {}
+    }
+    if (allOsras.length === 0) allOsras = getAllConfiguredOsras();
+
+    const classKeys = Array.from(new Set(
+        allOsras
+            .map(o => String(o?.syncKey || '').trim())
+            .filter(k => k && k !== 'MASTER_ACCESS' && k !== 'ADMIN_MODE' && k !== 'STAGE_ADMIN')
+    ));
+
+    // 2. Read every class from Firestore. copiesById: childId -> [{ syncKey, docId, data }]
+    const copiesById = new Map();
+    const fetchedClassKeys = new Set();
+
+    if (navigator.onLine) {
+        for (let i = 0; i < classKeys.length; i++) {
+            const key = classKeys[i];
+            report('scan', i + 1, classKeys.length, key);
+            try {
+                const snap = await getDocs(collection(firestore, 'Osras', key, 'children'));
+                fetchedClassKeys.add(key);
+                for (const docSnap of (snap.docs || [])) {
+                    const data = processCloudDoc(docSnap);
+                    if (!data) continue;
+                    const childId = String(ensureCleanChildId(data.id || docSnap.id, data.gender));
+                    if (!copiesById.has(childId)) copiesById.set(childId, []);
+                    copiesById.get(childId).push({ syncKey: key, docId: docSnap.id, data });
+                }
+            } catch (err) {
+                console.warn(` [EmergencyRestore] Could not read Osras/${key}/children:`, err?.message);
+                failedClasses.push(key);
+            }
+        }
+    }
+
+    // Classes where each child is currently ACTIVE in the cloud
+    const activeClassesById = new Map();
+    for (const [childId, copies] of copiesById.entries()) {
+        const set = new Set(copies.filter(c => !c.data.isDeleted).map(c => c.syncKey));
+        activeClassesById.set(childId, set);
+    }
+
+    const localAll = await db.children.toArray();
+    const localById = new Map(localAll.map(c => [String(c.id), c]));
+
+    // 3. Restore deleted cloud copies
+    let restoredCloud = 0;
+    let skippedConfirmedMoves = 0;
+    const deletedCopies = [];
+    for (const [childId, copies] of copiesById.entries()) {
+        for (const copy of copies) {
+            if (copy.data.isDeleted) deletedCopies.push({ childId, copy });
+        }
+    }
+
+    for (let i = 0; i < deletedCopies.length; i++) {
+        const { childId, copy } = deletedCopies[i];
+        report('restore-cloud', i + 1, deletedCopies.length, copy.data.name || childId);
+
+        const activeElsewhere = activeClassesById.get(childId) || new Set();
+        const movedTo = copy.data.movedTo ? String(copy.data.movedTo) : '';
+        // Genuine move: the child is confirmed active in its movedTo target (or any other class) → keep tombstone.
+        if ((movedTo && activeElsewhere.has(movedTo)) || activeElsewhere.size > 0) {
+            skippedConfirmedMoves++;
+            continue;
+        }
+
+        // Restore into the class where this copy lives (pick only one copy per child if several are deleted)
+        if (activeElsewhere.size === 0 && activeClassesById.get(childId)?.__restoredInto) {
+            continue;
+        }
+
+        const localRec = localById.get(childId);
+        const merged = mergeChildRecordsPreservingPhoto(stripInternalChildFields(copy.data), localRec || {});
+        const restored = stripInternalChildFields({
+            ...merged,
+            id: childId,
+            syncKey: copy.syncKey,
+            isDeleted: false,
+            deletedAt: null,
+            deletedBy: null,
+            archiveReason: null,
+            mergedInto: null,
+            movedTo: null,
+            oldSyncKey: null,
+            restoredAt: now,
+            restoredBy: `${modifier} (استرجاع طارئ)`,
+            lastModifiedBy: modifier,
+            updatedAt: now,
+            isDirty: false
+        });
+
+        try {
+            await setDoc(
+                doc(firestore, 'Osras', copy.syncKey, 'children', copy.docId),
+                buildCloudChildDocument(restored),
+                { merge: true }
+            );
+            restoredCloud++;
+            const markSet = activeClassesById.get(childId) || new Set();
+            markSet.add(copy.syncKey);
+            markSet.__restoredInto = copy.syncKey;
+            activeClassesById.set(childId, markSet);
+            copy.data = { ...restored };
+        } catch (err) {
+            console.warn(` [EmergencyRestore] Cloud restore failed for ${childId} in ${copy.syncKey}:`, err?.message);
+            restored.isDirty = true; // will be pushed by the next sync
+            copy.data = { ...restored };
+        }
+    }
+
+    // 4. Pull ALL active cloud children cleanly into local Dexie (one record per child, newest active copy wins)
+    let pulledActive = 0;
+    const cloudIds = Array.from(copiesById.keys());
+    for (let i = 0; i < cloudIds.length; i++) {
+        const childId = cloudIds[i];
+        const copies = copiesById.get(childId) || [];
+        const activeCopies = copies.filter(c => !c.data.isDeleted);
+        if (activeCopies.length === 0) continue;
+
+        activeCopies.sort((a, b) => parseTimestampMs(b.data.updatedAt) - parseTimestampMs(a.data.updatedAt));
+        const best = activeCopies[0];
+        let mergedCloud = stripInternalChildFields(best.data);
+        for (let j = 1; j < activeCopies.length; j++) {
+            mergedCloud = mergeChildRecordsPreservingPhoto(mergedCloud, stripInternalChildFields(activeCopies[j].data));
+        }
+
+        const localRec = localById.get(childId);
+        // Keep un-pushed local edits of an ACTIVE local record (they will be pushed by the next sync)
+        if (localRec && localRec.isDirty && !localRec.isDeleted &&
+            parseTimestampMs(localRec.updatedAt) > parseTimestampMs(mergedCloud.updatedAt)) {
+            if (!isValidProfilePic(localRec.profilePic) && isValidProfilePic(mergedCloud.profilePic) && localRec.photoExplicitlyRemoved !== true) {
+                await db.children.update(localRec.id, { profilePic: mergedCloud.profilePic.trim() });
+            }
+            continue;
+        }
+
+        const finalRec = stripInternalChildFields({
+            ...mergeChildRecordsPreservingPhoto(mergedCloud, localRec || {}),
+            id: childId,
+            syncKey: best.syncKey,
+            isDeleted: false,
+            deletedAt: null,
+            deletedBy: null,
+            archiveReason: null,
+            mergedInto: null,
+            movedTo: null,
+            isDirty: Boolean(mergedCloud.isDirty)
+        });
+        await db.children.put(finalRec);
+        localById.set(childId, finalRec);
+        pulledActive++;
+        if (i % 50 === 0) report('pull', i + 1, cloudIds.length, finalRec.name || childId);
+    }
+
+    // 5. Restore local-only deleted records (not present anywhere in the cloud) and push them back
+    let restoredLocal = 0;
+    for (const localRec of localById.values()) {
+        if (!localRec.isDeleted) continue;
+        const childId = String(localRec.id);
+        const activeSet = activeClassesById.get(childId);
+        if (activeSet && activeSet.size > 0) continue; // already handled via cloud pull
+
+        // Confirmed move: active in its movedTo class already (local or cloud)
+        if (localRec.movedTo && activeSet && activeSet.has(String(localRec.movedTo))) continue;
+
+        const hasCloudCopy = copiesById.has(childId);
+        const targetKey = normalizeToValidSyncKey(localRec.syncKey || '') || String(localRec.syncKey || '');
+        // If the class of a cloud-present copy could not be fetched, skip (don't guess)
+        if (!targetKey) continue;
+        if (!hasCloudCopy && failedClasses.includes(targetKey)) continue;
+
+        const restored = stripInternalChildFields({
+            ...localRec,
+            syncKey: targetKey,
+            isDeleted: false,
+            deletedAt: null,
+            deletedBy: null,
+            archiveReason: null,
+            mergedInto: null,
+            movedTo: null,
+            oldSyncKey: null,
+            restoredAt: now,
+            restoredBy: `${modifier} (استرجاع طارئ)`,
+            lastModifiedBy: modifier,
+            updatedAt: now,
+            isDirty: true
+        });
+        await db.children.put(restored);
+        restoredLocal++;
+
+        if (navigator.onLine && fetchedClassKeys.has(targetKey)) {
+            try {
+                await setDoc(
+                    doc(firestore, 'Osras', targetKey, 'children', childId),
+                    buildCloudChildDocument({ ...restored, isDirty: false }),
+                    { merge: true }
+                );
+                await db.children.update(childId, { isDirty: false });
+            } catch (err) {
+                console.warn(` [EmergencyRestore] Local→cloud restore deferred for ${childId}:`, err?.message);
+            }
+        }
+    }
+
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('children-updated'));
+    }
+
+    const result = {
+        success: failedClasses.length === 0,
+        restoredCloud,
+        restoredLocal,
+        pulledActive,
+        skippedConfirmedMoves,
+        scannedClasses: fetchedClassKeys.size,
+        failedClasses
+    };
+    console.log(' [EmergencyRestore] Done:', result);
+    return result;
 }

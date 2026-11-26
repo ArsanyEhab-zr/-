@@ -1,6 +1,6 @@
 import CryptoJS from 'crypto-js';
 
-// 🚨 Persistent Offline Encryption Key Strategy
+// Persistent Offline Encryption Key Strategy
 // 1. We first try to get the existing key from localStorage to ensure we can decrypt offline data.
 // 2. If it doesn't exist (first run), we get it from env vars, and save it to localStorage forever.
 const initSecretKey = () => {

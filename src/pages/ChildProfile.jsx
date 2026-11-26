@@ -3,7 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import useAutoSync from '../hooks/useAutoSync';
-import { ArrowRight, Phone, Save, History, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { ArrowRight, Phone, Save, History, CheckCircle2, AlertTriangle, User } from 'lucide-react';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { saveAndSyncChildEdit, getCurrentServantModificationName } from '../db/sync';
 import { resolveChildClassInfo } from '../utils/nameUtils';
@@ -63,7 +63,7 @@ const ChildProfile = () => {
         setIsInterventionRequired(false);
         
         triggerAutoSync();
-        alert('تم حفظ تقرير الافتقاد في ملف المخدوم بنجاح! ✅');
+        alert('تم حفظ تقرير الافتقاد في ملف المخدوم بنجاح! ');
     };
 
     if (!child || child.isDeleted) return <div className="text-center p-10 font-bold text-slate-500">المخدوم غير موجود أو تم حذفه.</div>;
@@ -81,8 +81,8 @@ const ChildProfile = () => {
                 {/* ─── Header ─── */}
                 <div className="flex items-center justify-between mb-8 bg-white/80 backdrop-blur-md p-4 rounded-[2.5rem] shadow-sm border border-slate-200">
                     <div className="flex items-center gap-4">
-                        <div className={`w-14 h-14 rounded-full ${themeBg} flex items-center justify-center text-3xl shadow-inner overflow-hidden`}>
-                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} width="56" height="56" loading="eager" onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : (isGirl ? '👧' : '👦')}
+                        <div className={`w-14 h-14 rounded-full ${themeBg} flex items-center justify-center shadow-inner overflow-hidden shrink-0`}>
+                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} width="56" height="56" loading="eager" onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : <User size={26} className={isGirl ? 'text-pink-500' : 'text-[#1B2A59]'} />}
                         </div>
                         <div>
                             <h1 className="text-xl md:text-2xl font-black text-slate-800 flex items-center gap-2 flex-wrap">
@@ -92,9 +92,9 @@ const ChildProfile = () => {
                                 <span className={`px-2 py-0.5 rounded-full ${badgeBg} ${themeText} border ${themeBorder}`}>
                                     مواظبة: {child.streak} / 4
                                 </span>
-                                {child.fatherPhone && <span className="flex items-center gap-1" title="تليفون الأب">👨 {child.fatherPhone}</span>}
-                                {child.motherPhone && <span className="flex items-center gap-1" title="تليفون الأم">👩 {child.motherPhone}</span>}
-                                {child.childPhone && <span className="flex items-center gap-1" title="تليفون المخدوم">👦 {child.childPhone}</span>}
+                                {child.fatherPhone && <span className="flex items-center gap-1" title="تليفون الأب"><Phone size={12} className="text-blue-600" /> الأب: {child.fatherPhone}</span>}
+                                {child.motherPhone && <span className="flex items-center gap-1" title="تليفون الأم"><Phone size={12} className="text-pink-600" /> الأم: {child.motherPhone}</span>}
+                                {child.childPhone && <span className="flex items-center gap-1" title="تليفون المخدوم"><Phone size={12} className="text-emerald-600" /> المخدوم: {child.childPhone}</span>}
                                 {!child.fatherPhone && !child.motherPhone && !child.childPhone && child.phone && <span className="flex items-center gap-1"><Phone size={12} /> {child.phone}</span>}
                             </div>
                         </div>
@@ -105,7 +105,7 @@ const ChildProfile = () => {
                 </div>
 
 
-                {/* ─── 🎙️ المساعد الصوتي للافتقاد تم استبداله بمربع نص ─── */}
+                {/* ─── المساعد الصوتي للافتقاد تم استبداله بمربع نص ─── */}
                 <section className="bg-linear-to-br from-indigo-900 to-purple-900 p-6 md:p-8 rounded-[2.5rem] shadow-xl text-white relative overflow-hidden group mb-8">
                     <div className="absolute -left-10 -top-10 w-40 h-40 bg-purple-500/20 rounded-full blur-3xl"></div>
 
@@ -142,7 +142,7 @@ const ChildProfile = () => {
                     </div>
                 </section>
 
-                {/* ─── 📝 سجل الملاحظات السابقة ─── */}
+                {/* ─── سجل الملاحظات السابقة ─── */}
                 <section className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-200">
                     <h3 className="text-lg font-black text-slate-800 mb-4 flex items-center gap-2">
                         <History className="text-indigo-500" size={20} /> سجل الافتقاد السابق

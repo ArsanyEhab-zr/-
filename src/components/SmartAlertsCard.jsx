@@ -5,11 +5,13 @@ import { Link } from 'react-router-dom';
 import {
     AlertTriangle, Bell, MapPin, CheckCircle2, ChevronDown, ChevronUp,
     MessageCircle, ExternalLink, Filter, Calendar, Phone, Check,
-    HeartHandshake, Clock, ShieldAlert
+    HeartHandshake, Clock, ShieldAlert, User, Home as HomeIcon
 } from 'lucide-react';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
+import { syncDataWithCloud } from '../db/sync';
+import { getActiveValidChildren } from '../utils/activeChildrenFilter';
 
-// 🛠️ دالة مساعدة لتحويل أي صيغة تاريخ أو Timestamp إلى ميلي ثانية بدقة
+// دالة مساعدة لتحويل أي صيغة تاريخ أو Timestamp إلى ميلي ثانية بدقة
 const parseTimestamp = (v) => {
     if (!v) return 0;
     if (typeof v === 'number') return v;
@@ -19,7 +21,7 @@ const parseTimestamp = (v) => {
     return isNaN(t) ? 0 : t;
 };
 
-// 🛠️ حساب آخر 3 أيام جمعة حدثت بالفعل حتى تاريخ اليوم
+// حساب آخر 3 أيام جمعة حدثت بالفعل حتى تاريخ اليوم
 const getLast3Fridays = () => {
     const fridays = [];
     const today = new Date();
@@ -44,7 +46,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
     const [resolvingId, setResolvingId] = useState(null);
     const [justResolvedId, setJustResolvedId] = useState(null);
 
-    // 🌟 ماب لأسماء الفصول للوحة الأدمن
+    // ماب لأسماء الفصول للوحة الأدمن
     const osraMap = useMemo(() => {
         const map = new Map();
         for (const o of (allOsras || [])) {
@@ -69,34 +71,29 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
         return osraMap.get(String(activeClassKey).trim()) || activeClassKey;
     }, [activeClassKey, isGlobalAdminKey, osraMap]);
 
-    // 🔄 الحساب المباشر والتفاعلي لقائمة التنبيهات مع مراقبة مباشرة لـ db.children و db.attendance
+    // الحساب المباشر والتفاعلي لقائمة التنبيهات مع مراقبة مباشرة لـ db.children و db.attendance
     // يضمن إعادة الحساب الفوري لأي تعديل محلي أو تغيير قادم عبر فايربيز من أجهزة الخدام الأخرى
     const alertsData = useLiveQuery(async () => {
-        // 1. جلب المخدومين مباشرة من Dexie مع مراعاة الصلاحيات وفصل الخادم
+        // 1. جلب المخدومين النشطين فقط عبر المصدر الموحد مع مراعاة الصلاحيات وفصل الخادم
+        let rawKids = [];
         let kids = [];
         if (isMaster) {
-            // إذا اختار الأدمن فصلاً محدداً من القائمة المنسدلة (مثال: 'St_Ephrem_2026')
             if (!isGlobalAdminKey) {
-                kids = await db.children.where('syncKey').equals(activeClassKey).toArray();
+                rawKids = await db.children.where('syncKey').equals(activeClassKey).toArray();
+                kids = getActiveValidChildren(rawKids, allOsras && allOsras.length > 0 ? allOsras : null, { syncKey: activeClassKey });
             } else {
-                // إظهار جميع المخدومين فقط إذا لم يتم اختيار فصل محدد (وضع كل الأسر)
-                kids = await db.children.toArray();
-                try {
-                    const saved = localStorage.getItem('appSettings');
-                    const settings = saved ? JSON.parse(saved) : {};
-                    const allValidSyncKeys = new Set((settings.services || []).flatMap(s => s.osras || []).map(o => String(o.syncKey || '').trim()).filter(Boolean));
-                    if (allValidSyncKeys.size > 0) {
-                        kids = kids.filter(c => allValidSyncKeys.has(String(c.syncKey || '').trim()));
-                    }
-                } catch (_) {}
+                rawKids = await db.children.toArray();
+                kids = getActiveValidChildren(rawKids, allOsras && allOsras.length > 0 ? allOsras : null);
             }
         } else {
-            // الخادم العادي: حصر القائمة في فصله فقط
-            const targetKey = activeClassKey || localStorage.getItem('currentSyncKey');
-            if (targetKey && targetKey !== 'MASTER_ACCESS' && targetKey !== 'ADMIN_MODE' && targetKey !== 'STAGE_ADMIN') {
-                kids = await db.children.where('syncKey').equals(targetKey).toArray();
+            // الخادم العادي: حصر القائمة في فصله فقط عبر المصدر الموحد
+            const targetKey = !isGlobalAdminKey ? activeClassKey : String(localStorage.getItem('currentSyncKey') || '').trim();
+            if (targetKey && !['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN', 'ALL_CHURCH'].includes(targetKey)) {
+                rawKids = await db.children.where('syncKey').equals(targetKey).toArray();
+                kids = getActiveValidChildren(rawKids, allOsras && allOsras.length > 0 ? allOsras : null, { syncKey: targetKey });
             } else {
-                kids = await db.children.toArray();
+                rawKids = await db.children.toArray();
+                kids = getActiveValidChildren(rawKids, allOsras && allOsras.length > 0 ? allOsras : null);
             }
         }
 
@@ -138,7 +135,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
             if (!cId || seenIds.has(cId)) continue;
             seenIds.add(cId);
 
-            // 🛡️ فحص التأجيل العالمي (Global Snooze): تجاهل أي مخدوم تم تأجيل تنبيهه للجميع
+            // فحص التأجيل العالمي (Global Snooze): تجاهل أي مخدوم تم تأجيل تنبيهه للجميع
             if (child.alertSnoozedUntil && Number(child.alertSnoozedUntil) > nowTime) {
                 continue;
             }
@@ -210,37 +207,60 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
         });
     };
 
-    // 🌟 1. تسجيل الافتقاد العالمي (Global Log Visitation)
+    // 1. تسجيل الافتقاد العالمي (Global Log Visitation)
     const handleResolveVisitation = async (child) => {
         setResolvingId(child.id);
         try {
             const now = Date.now();
-            const todayStr = new Date().toISOString().split('T')[0];
-            const cleanSyncKey = child.syncKey || localStorage.getItem('currentSyncKey') || '';
-            const attendanceId = `${todayStr}_${child.id}_visitation`;
+            const nowIso = new Date(now).toISOString();
+            const d = new Date(now);
+            const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            const rawStoredKey = String(localStorage.getItem('currentSyncKey') || '').trim();
+            const isPrivileged = (k) => !k || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(String(k).trim());
+            const cleanSyncKey = !isPrivileged(child.syncKey)
+                ? String(child.syncKey).trim()
+                : (!isPrivileged(rawStoredKey) ? rawStoredKey : '');
 
-            // تحديث بروفايل المخدوم في Dexie مباشرة بـ Date.now()
+            // تحديث بروفايل المخدوم في Dexie مباشرة بتاريخ اليوم النصي YYYY-MM-DD
             await db.children.update(child.id, {
-                last_visited: now,
+                last_visited: todayStr,
                 isDirty: true,
-                updatedAt: now
+                updatedAt: nowIso
             });
 
-            // تسجيل حركة الافتقاد في جدول الغياب للتاريخ والأرشيف
-            await db.attendance.put({
-                id: attendanceId,
-                childId: child.id,
-                date: todayStr,
-                type: 'visitation',
-                status: 'attended',
-                syncKey: cleanSyncKey,
-                isDirty: true,
-                isDeleted: false,
-                updatedAt: new Date(now).toISOString()
-            });
+            // تسجيل حركة الافتقاد في جدول الغياب بدون حقن id نصي يدوي (auto-increment ++id)
+            const existingVisitation = await db.attendance
+                .where('childId').equals(child.id)
+                .filter(a => a.date === todayStr && (a.type === 'visitation' || a.sessionId === 'visitation'))
+                .first();
+
+            if (existingVisitation) {
+                await db.attendance.update(existingVisitation.id, {
+                    status: 'present',
+                    type: 'visitation',
+                    sessionId: 'visitation',
+                    sessionKey: 'visitation',
+                    syncKey: cleanSyncKey || existingVisitation.syncKey || '',
+                    isDirty: true,
+                    isDeleted: false,
+                    updatedAt: nowIso
+                });
+            } else {
+                await db.attendance.add({
+                    childId: child.id,
+                    date: todayStr,
+                    type: 'visitation',
+                    sessionId: 'visitation',
+                    sessionKey: 'visitation',
+                    status: 'present',
+                    syncKey: cleanSyncKey,
+                    isDirty: true,
+                    isDeleted: false,
+                    updatedAt: nowIso
+                });
+            }
 
             // إطلاق المزامنة السحابية فوراً لرفع التعديل إلى فايربيز وتحديث كل الأجهزة
-            const { syncDataWithCloud } = await import('../db/sync.js');
             syncDataWithCloud();
 
             setJustResolvedId(child.id);
@@ -253,7 +273,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
         }
     };
 
-    // 🌟 2. تأجيل التنبيه العالمي لمدة 7 أيام (Global Snooze for 7 Days)
+    // 2. تأجيل التنبيه العالمي لمدة 7 أيام (Global Snooze for 7 Days)
     const handleSnooze = async (child) => {
         setResolvingId(child.id);
         try {
@@ -268,7 +288,6 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
             });
 
             // إطلاق المزامنة السحابية فوراً لتطبيق التأجيل على كافة أجهزة الخدام والأدمن
-            const { syncDataWithCloud } = await import('../db/sync.js');
             syncDataWithCloud();
         } catch (err) {
             console.error("Error snoozing alert globally:", err);
@@ -308,9 +327,9 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
         const cleaned = cleanPhone(raw);
         if (!cleaned) return null;
         const namePart = c.name ? c.name.split(' ').slice(0, 2).join(' ') : 'المخدوم';
-        let text = `سلام ونعمة يا فندم، بنطمن على البطل ${namePart} في خدمة مدارس الأحد ❤️✝️`;
+        let text = `سلام ونعمة يا فندم، بنطمن على البطل ${namePart} في خدمة مدارس الأحد `;
         if (item.hasConsecutiveAbsence) {
-            text = `سلام ونعمة يا فندم، مفتقدين البطل ${namePart} جداً في مدارس الأحد، وحابين نطمن عليه لعدم حضوره الجمع السابقة 🌟`;
+            text = `سلام ونعمة يا فندم، مفتقدين البطل ${namePart} جداً في مدارس الأحد، وحابين نطمن عليه لعدم حضوره الجمع السابقة `;
         }
         return `https://api.whatsapp.com/send?phone=${cleaned}&text=${encodeURIComponent(text)}`;
     };
@@ -319,7 +338,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
         <section className="mb-6 animate-in fade-in slide-in-from-top-3 duration-300 font-sans" dir="rtl">
             <div className="bg-linear-to-br from-amber-500/10 via-rose-500/5 to-indigo-500/10 backdrop-blur-md rounded-[2.5rem] p-5 border-2 border-amber-200/70 shadow-lg relative overflow-hidden">
                 
-                {/* 🌟 هيدر الكارت القابل للطي */}
+                {/* هيدر الكارت القابل للطي */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-amber-200/50">
                     <div className="flex items-center gap-3">
                         <div className="w-12 h-12 rounded-2xl bg-linear-to-br from-amber-500 to-rose-500 text-white flex items-center justify-center shadow-md shadow-amber-500/30 shrink-0 relative">
@@ -346,7 +365,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                             <p className="text-xs font-bold text-slate-500 mt-0.5">
                                 {alerts.length > 0 
                                     ? `يوجد ${alerts.length} مخدوم بحاجة لافتقاد أو متابعة غياب عاجلة${activeClassName ? ` في ${activeClassName}` : ''}`
-                                    : `جميع المخدومين${activeClassName ? ` في ${activeClassName}` : ''} في حالة افتقاد وحضور ممتازة 🌟`}
+                                    : `جميع المخدومين${activeClassName ? ` في ${activeClassName}` : ''} في حالة افتقاد وحضور ممتازة `}
                             </p>
                         </div>
                     </div>
@@ -363,7 +382,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                     </div>
                 </div>
 
-                {/* 🌟 محتوى التنبيهات القابل للتمدد */}
+                {/* محتوى التنبيهات القابل للتمدد */}
                 {!isCollapsed && (
                     <div className="mt-4 space-y-4 animate-in fade-in duration-200">
                         {/* أزرار الفلترة السريعة */}
@@ -381,23 +400,25 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                                 </button>
                                 <button
                                     onClick={() => setFilterType('absence')}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1 cursor-pointer ${
+                                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
                                         filterType === 'absence'
                                             ? 'bg-rose-600 text-white shadow-sm'
                                             : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
                                     }`}
                                 >
-                                    <span>🚨 غياب متكرر ({absenceTotal})</span>
+                                    <AlertTriangle size={13} />
+                                    <span>غياب متكرر ({absenceTotal})</span>
                                 </button>
                                 <button
                                     onClick={() => setFilterType('visitation')}
-                                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1 cursor-pointer ${
+                                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
                                         filterType === 'visitation'
                                             ? 'bg-amber-600 text-white shadow-sm'
                                             : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
                                     }`}
                                 >
-                                    <span>🏡 يحتاج افتقاد ({visitationTotal})</span>
+                                    <HomeIcon size={13} />
+                                    <span>يحتاج افتقاد ({visitationTotal})</span>
                                 </button>
                             </div>
                         )}
@@ -448,14 +469,14 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                                                         className="w-full h-full object-cover"
                                                     />
                                                 ) : (
-                                                    child.gender === 'بنت' ? '👧' : '👦'
+                                                    <User size={22} className={child.gender === 'بنت' ? 'text-pink-500' : 'text-[#1B2A59]'} />
                                                 )}
                                             </div>
 
                                             <div className="space-y-1">
                                                 <div className="flex flex-wrap items-center gap-2">
                                                     <Link
-                                                        to={`/child/${child.id}`}
+                                                        to={`/child-profile/${child.id}`}
                                                         className="font-black text-sm text-slate-800 hover:text-indigo-600 transition-colors flex items-center gap-1"
                                                     >
                                                         {child.name}
@@ -490,7 +511,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
 
                                         {/* أزرار الإجراءات الفورية */}
                                         <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
-                                            {/* 🟢 زر تسجيل الافتقاد وحل التنبيه للجميع */}
+                                            {/* زر تسجيل الافتقاد وحل التنبيه للجميع */}
                                             <button
                                                 onClick={() => handleResolveVisitation(child)}
                                                 disabled={isResolving}
@@ -511,7 +532,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                                                 )}
                                             </button>
 
-                                            {/* ⏱️ زر التأجيل العالمي 7 أيام لكل الخدام */}
+                                            {/* زر التأجيل العالمي 7 أيام لكل الخدام */}
                                             <button
                                                 onClick={() => handleSnooze(child)}
                                                 disabled={isResolving}

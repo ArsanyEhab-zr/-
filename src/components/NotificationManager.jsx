@@ -4,7 +4,7 @@ import { Network } from '@capacitor/network';
 import { Capacitor } from '@capacitor/core';
 import { db } from '../db/database';
 
-// 🌟 مدير الإشعارات الذكية
+// مدير الإشعارات الذكية
 export default function NotificationManager() {
     const isInitialized = useRef(false);
 
@@ -22,7 +22,7 @@ export default function NotificationManager() {
                 }
             }
 
-            // --- 🤖 التراجع عن الإشعارات المعلقة القديمة لمنع التكرار (اختياري) ---
+            // --- التراجع عن الإشعارات المعلقة القديمة لمنع التكرار (اختياري) ---
             // await LocalNotifications.cancel({ notifications: [...] })
 
             // --- التريجر 1: الاتصال بالإنترنت (Network Listener) ---
@@ -30,7 +30,7 @@ export default function NotificationManager() {
                 if (status.connected && Capacitor.isNativePlatform()) {
                     await LocalNotifications.schedule({
                         notifications: [{
-                            title: '🌐 تم الاتصال بالإنترنت',
+                            title: ' تم الاتصال بالإنترنت',
                             body: 'البرنامج متصل دلوقتي بفايربيز، جاري مزامنة بياناتك عشان متضيعش!',
                             id: 1001, // ID فريد لحدث النت
                             schedule: { at: new Date(Date.now() + 1000) },
@@ -66,13 +66,13 @@ export default function NotificationManager() {
                         return; // مش تبعه
                     }
 
-                    // أعياد الميلاد 🎉
+                    // أعياد الميلاد
                     if (child.birthDate) {
                         const [, bMonth, bDay] = child.birthDate.split('-').map(Number);
                         
                         if (bMonth === currentMonth && bDay === currentDay) {
                             notificationsToSchedule.push({
-                                title: '🎉 عيد ميلاد النهاردة!',
+                                title: ' عيد ميلاد النهاردة!',
                                 body: `النهاردة عيد ميلاد المخدوم [${child.name}]، ادخل هنيه!`,
                                 id: idCounter++,
                                 schedule: { at: new Date(Date.now() + 5000) },
@@ -80,7 +80,7 @@ export default function NotificationManager() {
                             });
                         } else if (bMonth === nextMonth && bDay === nextDay) {
                             notificationsToSchedule.push({
-                                title: '🎉 عيد ميلاد بكرة!',
+                                title: ' عيد ميلاد بكرة!',
                                 body: `بكرة عيد ميلاد المخدوم [${child.name}]، جهز له الهدية!`,
                                 id: idCounter++,
                                 schedule: { at: new Date(Date.now() + 7000) },
@@ -89,7 +89,7 @@ export default function NotificationManager() {
                         }
                     }
 
-                    // الغياب الخطر (3 أسابيع = 21 يوم) ⚠️
+                    // الغياب الخطر (3 أسابيع = 21 يوم)
                     // بنحسب من last_service كأقوى دليل
                     if (child.last_service) {
                         const lastServiceDate = new Date(child.last_service);
@@ -104,7 +104,7 @@ export default function NotificationManager() {
                             // بنفكر الخادم كل 7 أيام لو لسه غايب الخطر
                             if (daysSinceLastNotified >= 7) {
                                 notificationsToSchedule.push({
-                                    title: '⚠️ غياب خطر (افتقاد ضروري)',
+                                    title: ' غياب خطر (افتقاد ضروري)',
                                     body: `المخدوم [${child.name}] غايب بقاله أكتر من 3 أسابيع! محتاج افتقاد ضروري.`,
                                     id: idCounter++,
                                     schedule: { at: new Date(Date.now() + 10000) },
@@ -126,7 +126,7 @@ export default function NotificationManager() {
 
                     if (lessonAvailableDate && lessonAvailableDate !== lastSeenLesson) {
                         notificationsToSchedule.push({
-                            title: '📚 منهج الأسبوع نزل!',
+                            title: ' منهج الأسبوع نزل!',
                             body: 'تم رفع حبر وتأملات منهج السبت الجديد، ادخل جهز درسك يا خادم!',
                             id: 5001,
                             schedule: { at: new Date(Date.now() + 15000) },

@@ -2,7 +2,7 @@
 /* eslint-disable no-unused-vars */
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Calendar as CalendarIcon, Plus, ChevronRight, ChevronLeft, MapPin, CheckCircle2, ArrowRight, Globe } from 'lucide-react';
+import { Calendar as CalendarIcon, Plus, ChevronRight, ChevronLeft, MapPin, CheckCircle2, ArrowRight, Globe, Sparkles, Banknote } from 'lucide-react';
 import { db } from '../db/database';
 import { format, addMonths, subMonths, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isToday } from 'date-fns';
 import { ar } from 'date-fns/locale';
@@ -18,7 +18,7 @@ export default function CalendarPage() {
 
 
 
-    // 1️⃣ جلب الأحداث من الداتابيز المحلية
+    // 1 جلب الأحداث من الداتابيز المحلية
     const fetchEvents = async () => {
         if (!currentSyncKey) return;
         const allEvents = await db.events.toArray();
@@ -36,20 +36,20 @@ export default function CalendarPage() {
             const cacheKey = `holidays_${currentYear}`;
 
             const fixedHolidays = {
-                '01-07': 'عيد الميلاد المجيد 🌟',
-                '01-19': 'عيد الغطاس المجيد 🌊',
-                '01-25': 'عيد الشرطة / ثورة 25 يناير 🇪🇬',
-                '03-19': 'عيد الصليب ✝️',
-                '04-25': 'عيد تحرير سيناء 🇪🇬',
-                '05-01': 'عيد العمال 👷‍♂️',
-                '06-01': 'دخول العائلة المقدسة مصر 🇪🇬',
-                '06-30': 'ثورة 30 يونيو 🇪🇬',
-                '07-12': 'عيد الرسل 👑',
-                '07-23': 'ثورة 23 يوليو 🇪🇬',
-                '08-22': 'صعود جسد العذراء مريم 🕊️',
-                '09-11': 'عيد النيروز 🌴',
-                '09-27': 'عيد الصليب ✝️',
-                '10-06': 'انتصارات أكتوبر 🪖'
+                '01-07': 'عيد الميلاد المجيد ',
+                '01-19': 'عيد الغطاس المجيد ',
+                '01-25': 'عيد الشرطة / ثورة 25 يناير ',
+                '03-19': 'عيد الصليب ',
+                '04-25': 'عيد تحرير سيناء ',
+                '05-01': 'عيد العمال ',
+                '06-01': 'دخول العائلة المقدسة مصر ',
+                '06-30': 'ثورة 30 يونيو ',
+                '07-12': 'عيد الرسل ',
+                '07-23': 'ثورة 23 يوليو ',
+                '08-22': 'صعود جسد العذراء مريم ',
+                '09-11': 'عيد النيروز ',
+                '09-27': 'عيد الصليب ',
+                '10-06': 'انتصارات أكتوبر '
             };
 
             let dynamicHolidays = {};
@@ -62,7 +62,7 @@ export default function CalendarPage() {
                     const res = await fetch(`https://date.nager.at/api/v3/PublicHolidays/${currentYear}/EG`);
                     const data = await res.json();
                     data.forEach(h => {
-                        dynamicHolidays[h.date] = h.localName + ' 🎈';
+                        dynamicHolidays[h.date] = h.localName + '';
                     });
                     localStorage.setItem(cacheKey, JSON.stringify(dynamicHolidays));
                 } catch (error) {
@@ -100,7 +100,7 @@ export default function CalendarPage() {
             {/* Header */}
             <div className="bg-slate-800/50 backdrop-blur-lg border-b border-white/10 sticky top-0 z-40 px-4 py-4 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                    {/* 🌟 زرار العودة للرئيسية */}
+                    {/* زرار العودة للرئيسية */}
                     <button onClick={() => navigate(-1)} className="p-2 bg-slate-700 hover:bg-slate-600 rounded-full transition-colors text-slate-300">
                         <ArrowRight size={20} />
                     </button>
@@ -173,7 +173,7 @@ export default function CalendarPage() {
 
                     {selectedHoliday && (
                         <div className="mb-4 bg-linear-to-r from-rose-500/20 to-orange-500/20 border border-rose-500/30 p-4 rounded-2xl flex items-center gap-4 shadow-lg">
-                            <div className="bg-rose-500/30 p-2.5 rounded-xl text-rose-200 text-xl">🎉</div>
+                            <div className="bg-rose-500/30 p-2.5 rounded-xl text-rose-200"><Sparkles size={20} /></div>
                             <div>
                                 <p className="text-[10px] text-rose-300 font-bold tracking-wider mb-0.5">إجازة / مناسبة</p>
                                 <p className="text-sm text-white font-black">{selectedHoliday}</p>
@@ -202,8 +202,8 @@ export default function CalendarPage() {
                                             <h4 className="font-bold text-white mb-2 flex items-center gap-2 flex-wrap">
                                                 {(event.isGlobal || event.syncKey === 'global') && <span className="bg-amber-500/20 text-amber-400 border border-amber-500/30 text-[10px] px-2 py-0.5 rounded-full whitespace-nowrap flex items-center gap-1"><Globe size={10} /> حدث عام</span>}
                                                 {event.title}
-                                                {/* 🌟 نقطة صفرا صغيرة بتدل إن الحدث ده لسه مترفعش للسحابة */}
-                                                {!event.isSynced && <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" title="يحتاج لمزامنة"></span>}
+                                                {/* نقطة صفرا صغيرة بتدل إن الحدث ده لسه مترفعش للسحابة */}
+                                                {event.isDirty && <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" title="يحتاج لمزامنة"></span>}
                                             </h4>
 
                                             <div className="flex flex-wrap items-center gap-2">
@@ -214,7 +214,7 @@ export default function CalendarPage() {
                                                 </div>
 
                                                 <div className="flex items-center gap-1 text-xs font-bold text-emerald-400 bg-emerald-500/10 px-2 py-1 rounded-lg">
-                                                    <span className="text-sm leading-none">💰</span> {event.price || 'مجانًا'}
+                                                    <Banknote size={13} /> {event.price || 'مجانًا'}
                                                 </div>
                                             </div>
                                         </div>
