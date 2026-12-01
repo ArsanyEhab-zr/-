@@ -1,12 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import React, { useState } from 'react';
+import { useParams, useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import useAutoSync from '../hooks/useAutoSync';
-import { ArrowRight, Phone, Save, History, CheckCircle2, AlertTriangle, User } from 'lucide-react';
-import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
+import { ArrowRight, Phone, Save, History, AlertTriangle } from 'lucide-react';
+import { getAvatarUrl, isLikelyImageFile } from '../utils/imageUtils';
+import { uploadImageToCloudinary } from '../utils/cloudinary';
 import { saveAndSyncChildEdit, getCurrentServantModificationName } from '../db/sync';
 import { resolveChildClassInfo } from '../utils/nameUtils';
+import ChildPhotoPicker from '../components/ChildPhotoPicker';
 
 const ChildProfile = () => {
     const { triggerAutoSync } = useAutoSync();
@@ -22,8 +24,66 @@ const ChildProfile = () => {
     }, [childId]);
 
     const [isSaving, setIsSaving] = useState(false);
+    const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
     const [aiSummary, setAiSummary] = useState('');
     const [isInterventionRequired, setIsInterventionRequired] = useState(false);
+
+    const handleProfilePhotoChange = async (file) => {
+        if (!child || !file) return;
+        if (!isLikelyImageFile(file)) {
+            alert('يرجى اختيار ملف صورة صالح (JPG / PNG / WebP / HEIC).');
+            return;
+        }
+        setIsUploadingPhoto(true);
+        try {
+            const imageResult = await uploadImageToCloudinary(file, 'image');
+            if (imageResult) {
+                const modifier = getCurrentServantModificationName();
+                await saveAndSyncChildEdit(
+                    child.id,
+                    {
+                        profilePic: imageResult,
+                        photoExplicitlyRemoved: false,
+                        lastModifiedBy: modifier,
+                        updatedAt: Date.now(),
+                        isDirty: true
+                    },
+                    modifier
+                );
+                triggerAutoSync();
+            }
+        } catch (err) {
+            console.error('[ChildProfile] Photo update failed:', err);
+            alert(err?.message || 'تعذر تحديث الصورة حالياً، يرجى المحاولة مرة أخرى.');
+        } finally {
+            setIsUploadingPhoto(false);
+        }
+    };
+
+    const handleProfilePhotoClear = async () => {
+        if (!child || !window.confirm('هل تريد حذف صورة المخدوم الحالية؟')) return;
+        setIsUploadingPhoto(true);
+        try {
+            const modifier = getCurrentServantModificationName();
+            await saveAndSyncChildEdit(
+                child.id,
+                {
+                    profilePic: '',
+                    photoExplicitlyRemoved: true,
+                    lastModifiedBy: modifier,
+                    updatedAt: Date.now(),
+                    isDirty: true
+                },
+                modifier
+            );
+            triggerAutoSync();
+        } catch (err) {
+            console.error('[ChildProfile] Photo clear failed:', err);
+            alert('تعذر حذف الصورة حالياً.');
+        } finally {
+            setIsUploadingPhoto(false);
+        }
+    };
 
     const saveNote = async () => {
         if (!aiSummary || isSaving || !child) return;
@@ -79,12 +139,19 @@ const ChildProfile = () => {
             <div className="relative z-10 max-w-3xl mx-auto px-4 pt-6">
 
                 {/* ─── Header ─── */}
-                <div className="flex items-center justify-between mb-8 bg-white/80 backdrop-blur-md p-4 rounded-[2.5rem] shadow-sm border border-slate-200">
-                    <div className="flex items-center gap-4">
-                        <div className={`w-14 h-14 rounded-full ${themeBg} flex items-center justify-center shadow-inner overflow-hidden shrink-0`}>
-                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} width="56" height="56" loading="eager" onError={handleImageError} className="w-full h-full object-cover" alt={child.name} /> : <User size={26} className={isGirl ? 'text-pink-500' : 'text-[#1B2A59]'} />}
-                        </div>
-                        <div>
+                <div className="flex items-center justify-between mb-8 bg-white/80 backdrop-blur-md p-4 rounded-[2.5rem] shadow-sm border border-slate-200 gap-3">
+                    <div className="flex items-center gap-4 min-w-0">
+                        <ChildPhotoPicker
+                            variant="compact"
+                            photoUrl={child.profilePic ? getAvatarUrl(child.profilePic) : ''}
+                            altText={child.name}
+                            isUploading={isUploadingPhoto}
+                            onFileSelected={handleProfilePhotoChange}
+                            onClear={child.profilePic ? handleProfilePhotoClear : null}
+                            avatarBgClass={isGirl ? 'bg-pink-100 text-pink-600' : 'bg-blue-100 text-[#1B2A59]'}
+                            avatarBorderClass="border-white"
+                        />
+                        <div className="min-w-0">
                             <h1 className="text-xl md:text-2xl font-black text-slate-800 flex items-center gap-2 flex-wrap">
                                 {(!isGirl && child.isOrdained) ? (child.ordinationRank || 'شماس') + ' / ' : ''}{child.name}
                             </h1>

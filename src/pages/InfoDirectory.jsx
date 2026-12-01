@@ -2,10 +2,11 @@ import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import { Link } from 'react-router-dom';
-import { Search, Phone, Info, ChevronLeft, Gift, Cake, User } from 'lucide-react';
+import { Search, Phone, Info, ChevronLeft, Gift, Cake, User, MessageCircle, MessageSquare } from 'lucide-react';
 import BottomNav from '../components/BottomNav';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import { matchesArabicSearchQuery, buildEgyptContactLinks } from '../utils/nameUtils';
 
 export default function InfoDirectory() {
     const [activeFilter, setActiveFilter] = useState("all");
@@ -28,8 +29,10 @@ export default function InfoDirectory() {
             active = getActiveValidChildren(kids, null, { syncKey: currentSyncKey });
         }
         if (searchQuery.trim()) {
-            const q = searchQuery.trim().toLowerCase();
-            return active.filter(c => String(c.name || '').toLowerCase().includes(q));
+            return active.filter(c => {
+                const haystack = `${c.name || ''} ${c.fatherPhone || ''} ${c.motherPhone || ''} ${c.childPhone || ''} ${c.phone || ''} ${c.id || ''}`;
+                return matchesArabicSearchQuery(haystack, searchQuery);
+            });
         }
         return active;
     }, [searchQuery, currentSyncKey, isMaster]);
@@ -151,32 +154,49 @@ export default function InfoDirectory() {
                     ) : (
                         filteredChildren.map(child => {
                             const isBday = isBirthdayToday(child.birthDate);
+                            const contact = buildEgyptContactLinks(child);
 
                             return (
-                                <Link key={child.id} to={`/info/${child.id}`} className={`p-4 rounded-3xl shadow-sm border flex items-center gap-4 transition-all relative overflow-hidden ${isBday ? 'bg-linear-to-l from-yellow-50 to-amber-100 border-yellow-400 shadow-yellow-200/50 scale-[1.02]' : 'bg-white border-slate-100 hover:border-emerald-200'}`}>
+                                <div key={child.id} className={`p-4 rounded-3xl shadow-sm border flex flex-col gap-3 transition-all relative overflow-hidden ${isBday ? 'bg-linear-to-l from-yellow-50 to-amber-100 border-yellow-400 shadow-yellow-200/50' : 'coptic-card'}`}>
                                     {isBday && <div className="absolute top-0 left-0 w-full h-1.5 bg-linear-to-r from-yellow-400 via-pink-500 to-yellow-400 animate-pulse"></div>}
 
-                                    <div className={`w-14 h-14 rounded-full flex items-center justify-center overflow-hidden shadow-inner shrink-0 ${isBday ? 'bg-yellow-200 border-2 border-yellow-400' : 'bg-slate-100'}`}>
-                                        {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="object-cover w-full h-full" alt={child.name} /> : <User size={24} className={child.gender === 'بنت' ? 'text-pink-500' : 'text-[#1B2A59]'} />}
-                                    </div>
+                                    <Link to={`/info/${child.id}`} className="flex items-center gap-3.5 min-w-0">
+                                        <div className={`w-14 h-14 rounded-full flex items-center justify-center overflow-hidden shadow-inner shrink-0 ${isBday ? 'bg-yellow-200 border-2 border-yellow-400' : 'bg-[#FAF5E8] border border-[#C8942E]/30'}`}>
+                                            {child.profilePic ? <img src={getAvatarUrl(child.profilePic)} onError={handleImageError} className="object-cover w-full h-full" alt={child.name} /> : <User size={24} className={child.gender === 'بنت' ? 'text-pink-500' : 'text-[#1B2A59]'} />}
+                                        </div>
 
-                                    <div className="flex-1">
-                                        <h3 className="font-black text-slate-800 text-sm flex items-center gap-1">
-                                            {child.name}
-                                            {isBday && <Cake size={16} className="text-pink-500 animate-bounce" />}
-                                        </h3>
-                                        <p className="text-[10px] text-slate-500 font-bold mt-1 flex items-center gap-1" dir="ltr">
-                                            <Phone size={10} /> {getDisplayPhone(child)}
-                                        </p>
-
-                                        {child.birthDate && (
-                                            <p className={`text-[10px] font-black mt-1.5 flex items-center gap-1 w-fit px-2 py-0.5 rounded-lg ${isBday ? 'bg-pink-500 text-white shadow-sm' : 'bg-slate-100 text-slate-500'}`}>
-                                                <Gift size={10} /> {child.birthDate} {isBday && ' (النهارده!)'}
+                                        <div className="flex-1 min-w-0">
+                                            <h3 className="font-black text-[#1B2A59] text-sm flex items-center gap-1 flex-wrap">
+                                                <span className="truncate">{child.name}</span>
+                                                {isBday && <Cake size={16} className="text-pink-500 animate-bounce shrink-0" />}
+                                            </h3>
+                                            <p className="text-[11px] text-slate-500 font-bold mt-1 flex items-center gap-1 tabular-nums" dir="ltr">
+                                                <Phone size={10} /> {getDisplayPhone(child)}
                                             </p>
-                                        )}
-                                    </div>
-                                    <ChevronLeft size={20} className={isBday ? "text-pink-500" : "text-slate-400"} />
-                                </Link>
+
+                                            {child.birthDate && (
+                                                <p className={`text-[10px] font-black mt-1.5 flex items-center gap-1 w-fit px-2 py-0.5 rounded-lg ${isBday ? 'bg-pink-500 text-white shadow-sm' : 'bg-[#FAF5E8] text-slate-600 border border-[#C8942E]/20'}`}>
+                                                    <Gift size={10} /> {child.birthDate} {isBday && ' (النهارده!)'}
+                                                </p>
+                                            )}
+                                        </div>
+                                        <ChevronLeft size={20} className={`shrink-0 ${isBday ? 'text-pink-500' : 'text-[#C8942E]'}`} />
+                                    </Link>
+
+                                    {contact.phone && (
+                                        <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-[#C8942E]/20">
+                                            <a href={contact.telHref} className="py-1.5 px-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] text-[11px] font-black flex items-center justify-center gap-1 transition-all">
+                                                <Phone size={12} /> اتصال
+                                            </a>
+                                            <a href={contact.whatsappHref} target="_blank" rel="noreferrer" className="py-1.5 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black flex items-center justify-center gap-1 transition-all">
+                                                <MessageCircle size={12} /> واتساب
+                                            </a>
+                                            <a href={contact.smsHref} className="py-1.5 px-2 rounded-xl bg-[#FAF5E8] hover:bg-[#EFE0C2] text-[#1B2A59] border border-[#C8942E]/40 text-[11px] font-black flex items-center justify-center gap-1 transition-all">
+                                                <MessageSquare size={12} /> رسالة
+                                            </a>
+                                        </div>
+                                    )}
+                                </div>
                             );
                         })
                     )}

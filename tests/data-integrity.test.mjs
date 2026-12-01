@@ -5,8 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ensureCleanChildId, generateChildId } from '../src/utils/idGenerator.js';
-import { getAllConfiguredOsras, resolveChildClassInfo } from '../src/utils/nameUtils.js';
+import {
+    getAllConfiguredOsras,
+    resolveChildClassInfo,
+    matchesArabicSearchQuery,
+    buildEgyptContactLinks
+} from '../src/utils/nameUtils.js';
 import { getActiveValidChildren } from '../src/utils/activeChildrenFilter.js';
+import { isLikelyImageFile, isHeicImageFile } from '../src/utils/imageUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -158,4 +164,64 @@ test('Dual-Edition Split (staff & parent): scripts, 97% cutout icons, ?v=3, ZERO
     const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.jsx'), 'utf8');
     assert.ok(appSrc.includes('ParentEditionShell'), 'App.jsx must isolate Parent Edition routes');
     assert.ok(appSrc.includes('/privacy-policy'), 'App.jsx must expose /privacy-policy');
+});
+
+test('Mobile/HEIC Image Pipeline: isLikelyImageFile, isHeicImageFile, URL.createObjectURL, and ChildPhotoPicker sr-only inputs', () => {
+    // Standard images
+    assert.equal(isLikelyImageFile({ name: 'photo.jpg', type: 'image/jpeg' }), true);
+    assert.equal(isLikelyImageFile({ name: 'avatar.webp', type: 'image/webp' }), true);
+    // Android camera files often have empty file.type === ""
+    assert.equal(isLikelyImageFile({ name: 'IMG_20261201_123456.jpg', type: '' }), true);
+    assert.equal(isLikelyImageFile({ name: '', type: '' }), true);
+    // Apple HEIC/HEIF photos
+    assert.equal(isLikelyImageFile({ name: 'IMG_0012.HEIC', type: '' }), true);
+    assert.equal(isLikelyImageFile({ name: 'IMG_0012.heif', type: 'image/heif' }), true);
+    assert.equal(isHeicImageFile({ name: 'IMG_0012.HEIC', type: '' }), true);
+    assert.equal(isHeicImageFile({ name: 'photo.heif', type: 'image/heif' }), true);
+    assert.equal(isHeicImageFile({ name: 'photo.jpg', type: 'image/jpeg' }), false);
+    // Non-image files must be rejected
+    assert.equal(isLikelyImageFile({ name: 'lesson.pdf', type: 'application/pdf' }), false);
+    assert.equal(isLikelyImageFile({ name: 'roster.xlsx', type: '' }), false);
+    assert.equal(isLikelyImageFile({ name: 'video.mp4', type: '' }), false);
+
+    // Memory-safe URL.createObjectURL + revokeObjectURL in imageUtils.js
+    const imgUtilsSrc = fs.readFileSync(path.join(ROOT, 'src/utils/imageUtils.js'), 'utf8');
+    assert.ok(imgUtilsSrc.includes('URL.createObjectURL'), 'imageUtils must use URL.createObjectURL');
+    assert.ok(imgUtilsSrc.includes('URL.revokeObjectURL'), 'imageUtils must revoke object URLs');
+
+    // ChildPhotoPicker sr-only inputs, capture="environment", reset value, track.stop()
+    const pickerSrc = fs.readFileSync(path.join(ROOT, 'src/components/ChildPhotoPicker.jsx'), 'utf8');
+    const srOnlyMatches = pickerSrc.match(/className="sr-only"/g) || [];
+    assert.equal(srOnlyMatches.length, 2, 'ChildPhotoPicker must use sr-only on both camera and gallery inputs');
+    assert.ok(!pickerSrc.includes('className="hidden"'), 'ChildPhotoPicker must not use display:none hidden class on file inputs');
+    assert.ok(pickerSrc.includes('capture="environment"'), 'Camera input must set capture="environment"');
+    assert.ok(pickerSrc.includes("e.target.value = ''"), 'Photo input must reset value after selection');
+    assert.ok(pickerSrc.includes('track.stop()'), 'Webcam modal must release tracks via track.stop()');
+    assert.ok(pickerSrc.includes("key={photoUrl || 'placeholder'}"), 'Avatar img must use React key + imgError state');
+});
+
+test('Smart Arabic Search, Normalized Egypt Contact Links, New Typography & Auto-Refresh PWA', () => {
+    assert.equal(matchesArabicSearchQuery('إبراهيم مينا فوزي 01234567890', 'ابراهيم فوزى ٠١٢٣'), true);
+    assert.equal(matchesArabicSearchQuery('مارية عاطف', 'ماريه'), true);
+    assert.equal(matchesArabicSearchQuery('جورج سامح', 'بيشوي'), false);
+
+    const links = buildEgyptContactLinks({
+        name: 'مارينا عاطف',
+        gender: 'بنت',
+        whatsappTarget: 'mother',
+        motherPhone: '٠١٢-٣٤٥٦-٧٨٩٠'
+    });
+    assert.equal(links.phone, '01234567890');
+    assert.equal(links.telHref, 'tel:01234567890');
+    assert.equal(links.smsHref, 'sms:01234567890');
+    assert.ok(links.whatsappHref.startsWith('https://wa.me/201234567890?text='));
+
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    const indexCss = fs.readFileSync(path.join(ROOT, 'src/index.css'), 'utf8');
+    assert.ok(indexHtml.includes('El+Messiri') && indexHtml.includes('Aref+Ruqaa') && indexHtml.includes('Reem+Kufi'));
+    assert.ok(indexCss.includes("'El Messiri'") && indexCss.includes("'Aref Ruqaa'"));
+
+    const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.jsx'), 'utf8');
+    assert.ok(mainSrc.includes('controllerchange'), 'main.jsx must auto-reload on SW controllerchange');
+    assert.ok(mainSrc.includes('visibilitychange'), 'main.jsx must check for SW updates on visibilitychange');
 });

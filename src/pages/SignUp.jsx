@@ -120,16 +120,17 @@ export default function SignUp() {
                                 <input 
                                     type="file" 
                                     accept="image/*" 
-                                    className="hidden" 
+                                    className="sr-only" 
                                     onChange={async (e) => {
-                                        const file = e.target.files[0];
+                                        const file = e.target.files?.[0];
+                                        e.target.value = "";
                                         if (file) {
                                             setIsUploadingImg(true);
                                             try {
-                                                const url = await uploadImageToCloudinary(file);
+                                                const url = await uploadImageToCloudinary(file, "image");
                                                 setFormData({ ...formData, profileImage: url });
                                             } catch (error) {
-                                                alert(error.message === "Cloudinary credentials are not configured in .env" ? "لم يتم إعداد Cloudinary بعد." : "فشل رفع الصورة.");
+                                                alert(error?.message || "تعذر رفع الصورة حالياً، حاول مرة أخرى.");
                                             }
                                             setIsUploadingImg(false);
                                         }

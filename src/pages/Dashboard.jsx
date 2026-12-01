@@ -26,6 +26,7 @@ import {
 } from '../db/sync';
 import {
     normalizeArabicName,
+    matchesArabicSearchQuery,
     buildStrictDuplicateKey,
     getAllConfiguredOsras,
     resolveChildClassInfo,
@@ -39,9 +40,11 @@ import {
     ensureExcelSafeImage,
     sanitizeExcelRow,
     getAvatarUrl,
-    isValidProfilePic
+    isValidProfilePic,
+    isLikelyImageFile
 } from '../utils/imageUtils';
 import SmartAlertsCard from '../components/SmartAlertsCard';
+import ChildPhotoPicker from '../components/ChildPhotoPicker';
 
 const getSettings = () => {
     const defaults = {
@@ -846,10 +849,22 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
     const [formChild, setFormChild] = useState(emptyChild);
 
     const filtered = (childrenData || []).filter(c => {
-        const matchesSearch = (c.name || '').includes(search);
+        const searchHaystack = `${c.name || ''} ${c.fatherPhone || ''} ${c.motherPhone || ''} ${c.childPhone || ''} ${c.phone || ''} ${c.id || ''}`;
+        const matchesSearch = matchesArabicSearchQuery(searchHaystack, search);
         const matchesGender = genderFilter === "all" ? true : c.gender === (genderFilter === "boys" ? "ولد" : "بنت");
         return matchesSearch && matchesGender;
     });
+
+    const duplicateNameMatches = useMemo(() => {
+        if (editingChild) return [];
+        const normInput = normalizeArabicName(formChild.name);
+        if (!normInput || normInput.length < 4) return [];
+        return (childrenData || []).filter(c => {
+            if (!c || c.isDeleted) return false;
+            const normExisting = normalizeArabicName(c.name);
+            return normExisting && normExisting === normInput;
+        });
+    }, [editingChild, formChild.name, childrenData]);
 
     const getDisplayPhone = (c) => {
         if (c.whatsappTarget === 'child' && c.childPhone) return ` ${c.childPhone}`;
@@ -863,28 +878,37 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
         return 'لا يوجد تليفون';
     };
 
-    const handleImageUpload = async (e) => {
-        const file = e.target.files[0];
-        if (file) {
-            setIsCompressingImage(true);
-            try {
-                const imageResult = await uploadImageToCloudinary(file, 'image');
-                if (imageResult) {
-                    setFormChild(prev => ({ ...prev, profilePic: imageResult, photoExplicitlyRemoved: false }));
-                    alert(navigator.onLine && imageResult.startsWith('http') ? " تم رفع الصورة بنجاح!" : " تم حفظ الصورة بنجاح (وضع أوفلاين)!");
-                }
-            } catch (err) {
-                console.error("Image upload error:", err);
-                alert(" فشل معالجة الصورة، حاول مرة تانية.");
-            } finally {
-                setIsCompressingImage(false);
+    const handleImageUpload = async (fileOrEvent) => {
+        const file = fileOrEvent?.target?.files?.[0] || fileOrEvent;
+        if (!file) return;
+        if (!isLikelyImageFile(file)) {
+            alert("يرجى اختيار ملف صورة صالح (JPG / PNG / WebP / HEIC).");
+            return;
+        }
+        setIsCompressingImage(true);
+        try {
+            const imageResult = await uploadImageToCloudinary(file, 'image');
+            if (imageResult) {
+                setFormChild(prev => ({ ...prev, profilePic: imageResult, photoExplicitlyRemoved: false }));
             }
+        } catch (err) {
+            console.error("Image upload error:", err);
+            alert(err?.message || "تعذر رفع الصورة حالياً، يرجى التأكد من الاتصال والمحاولة مرة أخرى.");
+        } finally {
+            setIsCompressingImage(false);
         }
     };
 
     const handleSave = async (e) => {
         e.preventDefault();
         if (!formChild.name) return alert("اكتب اسم المخدوم الأول!");
+
+        if (!editingChild && duplicateNameMatches.length > 0) {
+            const proceed = window.confirm(
+                `تنبيه: يوجد مخدوم مسجّل بنفس الاسم ("${formChild.name.trim()}") بالفعل (${duplicateNameMatches.length} سجل).\nهل أنت متأكد أنك تريد إضافته كمخدوم جديد؟`
+            );
+            if (!proceed) return;
+        }
 
         let bMonth = null;
         if (formChild.birthDate) {
@@ -971,25 +995,25 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                 </h3>
 
                 <form onSubmit={handleSave} className="space-y-6">
-                    <div className="flex flex-col items-center gap-3">
-                        <label className="relative cursor-pointer group">
-                            <div className={`w-28 h-28 rounded-full bg-slate-100 border-4 ${formChild.profilePic ? 'border-green-400 shadow-green-200' : 'border-slate-50'} shadow-lg flex items-center justify-center overflow-hidden transition-all`}>
-                                {isCompressingImage ? (
-                                    <div className="flex flex-col items-center text-indigo-500"><Loader2 className="animate-spin mb-1" size={28} /><span className="text-[10px] font-black">جاري الضغط</span></div>
-                                ) : formChild.profilePic ? (
-                                    <img src={getAvatarUrl(formChild.profilePic)} onError={handleImageError} className="w-full h-full object-cover" alt="Profile" />
-                                ) : (
-                                    <Camera className="text-slate-400 group-hover:text-indigo-500 transition-colors" size={36} />
-                                )}
-                            </div>
-                            <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} disabled={isCompressingImage} />
-                        </label>
-                    </div>
+                    <ChildPhotoPicker
+                        photoUrl={formChild.profilePic ? getAvatarUrl(formChild.profilePic) : ''}
+                        altText={formChild.name || 'صورة المخدوم'}
+                        isUploading={isCompressingImage}
+                        onFileSelected={handleImageUpload}
+                        onClear={() => setFormChild(prev => ({ ...prev, profilePic: '', photoExplicitlyRemoved: true }))}
+                        variant="full"
+                    />
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-slate-500 ml-1">الاسم رباعي *</label>
                             <input type="text" value={formChild.name || ''} onChange={e => setFormChild({ ...formChild, name: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" required />
+                            {!editingChild && duplicateNameMatches.length > 0 && (
+                                <div className="mt-2 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold flex items-start gap-2">
+                                    <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                                    <span>تنبيه: يوجد مخدوم مسجل بنفس الاسم بالفعل في السجلات ({duplicateNameMatches.length}). راجع القائمة قبل الحفظ لتجنب التكرار.</span>
+                                </div>
+                            )}
                         </div>
 
                         {allOsras.length > 0 && (

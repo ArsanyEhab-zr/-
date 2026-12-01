@@ -1,5 +1,6 @@
 import {
     compressImageToBase64,
+    compressImageForOfflineStorage,
     cropAndNormalizeAvatar,
     getAvatarUrl,
     getRawCloudinaryUrl,
@@ -7,11 +8,14 @@ import {
     getServantPhotoUrl,
     ensureExcelSafeImage,
     sanitizeExcelRow,
-    repairAllExistingImages
+    repairAllExistingImages,
+    isLikelyImageFile,
+    isHeicImageFile
 } from './imageUtils';
 
 export {
     compressImageToBase64,
+    compressImageForOfflineStorage,
     cropAndNormalizeAvatar,
     getAvatarUrl,
     getRawCloudinaryUrl,
@@ -19,47 +23,73 @@ export {
     getServantPhotoUrl,
     ensureExcelSafeImage,
     sanitizeExcelRow,
-    repairAllExistingImages
+    repairAllExistingImages,
+    isLikelyImageFile,
+    isHeicImageFile
 };
 
 /**
- * Uploads a crisp, high-quality image (max 800x800 @ 0.85 quality) to Cloudinary,
- * returning the clean raw HTTPS Cloudinary URL (NO `c_thumb` distortion!).
- * Falls back cleanly to a compact offline Base64 Data URI if offline or on network failure,
- * which is later upgraded to Cloudinary automatically via `upgradeDataUriToCloudinary`.
+ * Hardened Mobile & HEIC-Safe Image Uploader:
+ * - Recognizes Android camera files with empty `file.type` via `isLikelyImageFile`.
+ * - Compresses standard images memory-safely via `URL.createObjectURL` + `URL.revokeObjectURL`.
+ * - Handles Apple HEIC/HEIF gracefully: if browser canvas cannot decode HEIC, uploads the
+ *   original File directly so Cloudinary transcodes it natively server-side.
+ * - Falls back cleanly to a compact offline Base64 Data URI (<70KB) if offline or on network failure,
+ *   which is later upgraded to Cloudinary automatically via `upgradeDataUriToCloudinary`.
  *
  * @param {File|Blob|string} file
- * @param {string} resourceType - 'auto' | 'image' | 'raw'
+ * @param {string|Object} resourceTypeOrOptions - 'auto' | 'image' | 'raw' | { resourceType, maxWidth, maxHeight, quality }
  * @returns {Promise<string>}
  */
-export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
-    const isRawFile = resourceType === 'raw' || (file instanceof File && !file.type?.startsWith('image/'));
+export const uploadImageToCloudinary = async (file, resourceTypeOrOptions = 'auto') => {
+    const opts = typeof resourceTypeOrOptions === 'string'
+        ? { resourceType: resourceTypeOrOptions }
+        : (resourceTypeOrOptions || {});
+
+    const resourceType = opts.resourceType || 'auto';
+    const maxWidth = opts.maxWidth || 800;
+    const maxHeight = opts.maxHeight || maxWidth;
+    const quality = opts.quality || 0.82;
+
+    const isImageDataUrl = typeof file === 'string' && file.startsWith('data:image/');
+    const isImageFile = isLikelyImageFile(file);
+    const isRawFile = resourceType === 'raw' || (!isImageDataUrl && !isImageFile);
 
     let preparedHighRes = null;
     let offlineFallback = null;
     let fileToUpload = file;
 
-    if (!isRawFile) {
+    if (!isRawFile && typeof Image !== 'undefined' && typeof document !== 'undefined') {
         try {
-            // Crisp 800x800 @ 0.85 quality for Cloudinary storage (sharp faces, fast upload)
-            preparedHighRes = await compressImageToBase64(file, 800, 800, 0.85, 'image/jpeg');
+            // Memory-safe 800x800 @ 0.82 quality for fast mobile upload & crisp faces
+            preparedHighRes = await compressImageToBase64(file, maxWidth, maxHeight, quality, 'image/jpeg');
             fileToUpload = preparedHighRes;
         } catch (compErr) {
-            console.warn('[Cloudinary] High-res prep warning:', compErr?.message);
+            // For HEIC/HEIF or formats the browser canvas cannot decode, upload original file directly so Cloudinary transcodes it server-side
+            console.warn('[Cloudinary] Image compression skipped, uploading original:', compErr?.message);
+            fileToUpload = file;
         }
     }
 
     const buildOfflineFallback = async () => {
         if (offlineFallback) return offlineFallback;
         try {
-            offlineFallback = await compressImageToBase64(preparedHighRes || file, 480, 480, 0.72, 'image/jpeg');
+            offlineFallback = await compressImageForOfflineStorage(preparedHighRes || file, {
+                maxWidth,
+                maxHeight,
+                quality
+            });
             return offlineFallback;
-        } catch (_) {
-            return preparedHighRes;
+        } catch (fallbackErr) {
+            if (preparedHighRes) return preparedHighRes;
+            if (isHeicImageFile(file)) {
+                throw new Error('تعذر معالجة صورة HEIC بدون إنترنت؛ يرجى التحقق من الاتصال والمحاولة مرة أخرى.');
+            }
+            throw fallbackErr;
         }
     };
 
-    if (!navigator.onLine) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
         if (!isRawFile) {
             const fb = await buildOfflineFallback();
             if (fb) return fb;
@@ -67,15 +97,15 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
         throw new Error('لا يوجد اتصال بالإنترنت');
     }
 
-    const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME;
-    const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET;
+    const cloudName = String(import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
+    const uploadPreset = String(import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || '').trim();
 
     if (!cloudName || !uploadPreset) {
         if (!isRawFile) {
             const fb = await buildOfflineFallback();
             if (fb) return fb;
         }
-        throw new Error('Cloudinary credentials are not configured in .env');
+        throw new Error('تعذر رفع الصورة للسحابة حالياً');
     }
 
     const formData = new FormData();
@@ -84,7 +114,7 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
 
     try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
+        const timeoutId = setTimeout(() => controller.abort(), 30000);
 
         const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`, {
             method: 'POST',
@@ -94,12 +124,14 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-            throw new Error(`Cloudinary responded with status: ${response.status}`);
+            const errData = await response.json().catch(() => ({}));
+            const apiMsg = errData?.error?.message || `status ${response.status}`;
+            throw new Error(`فشل الرفع للسحابة (${apiMsg})`);
         }
 
         const data = await response.json();
         const rawUrl = data.secure_url || data.url;
-        if (!rawUrl) throw new Error('Cloudinary response missing URL');
+        if (!rawUrl) throw new Error('استجابة السحابة لا تحتوي على رابط الصورة');
 
         const secureUrl = rawUrl.replace(/^http:\/\//i, 'https://');
         return isRawFile ? secureUrl : getRawCloudinaryUrl(secureUrl);
@@ -113,6 +145,9 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
     }
 };
 
+export const uploadImageWithFallback = (file, optionsOrResourceType = 'image') =>
+    uploadImageToCloudinary(file, optionsOrResourceType);
+
 /**
  * Upgrades an offline Base64 Data URI (`data:image/...`) to a persistent Cloudinary HTTPS URL
  * during background sync (matching `avabarsom`'s `upgradeDataUriToCloudinary` pattern).
@@ -122,7 +157,7 @@ export const uploadImageToCloudinary = async (file, resourceType = 'auto') => {
  */
 export const upgradeDataUriToCloudinary = async (dataUri) => {
     const trimmed = String(dataUri || '').trim();
-    if (!trimmed.startsWith('data:image/') || trimmed.startsWith('data:image/svg+xml') || !navigator.onLine) {
+    if (!trimmed.startsWith('data:image/') || trimmed.startsWith('data:image/svg+xml') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         return { upgraded: false, url: trimmed };
     }
     try {

@@ -374,3 +374,95 @@ export function normalizeToValidSyncKey(rawKeyOrName, appSettingsInput = null, f
         ? raw
         : '';
 }
+
+/**
+ * Normalizes Arabic text + Arabic-Indic digits (٠-٩ / ۰-۹) for smart multi-word search.
+ */
+export function normalizeArabicSearchText(text) {
+    if (text === null || text === undefined) return '';
+    return normalizeArabicName(String(text))
+        .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06F0));
+}
+
+/**
+ * Multi-word Arabic search matcher supporting أ/إ/آ, ة/ه, ى/ي, diacritics, and Arabic digits (٠-٩).
+ */
+export function matchesArabicSearchQuery(targetText, query) {
+    const cleanQuery = normalizeArabicSearchText(query);
+    if (!cleanQuery) return true;
+    const haystack = normalizeArabicSearchText(targetText);
+    if (!haystack) return false;
+    const tokens = cleanQuery.split(' ').filter(Boolean);
+    return tokens.every(tok => haystack.includes(tok));
+}
+
+/**
+ * Builds normalized Egyptian Call (`tel:`), WhatsApp (`https://wa.me/20...`), and SMS (`sms:`) links
+ * on the exact same normalized number, with gender/role-aware Arabic WhatsApp phrasing.
+ */
+export function buildEgyptContactLinks(child, explicitPhone = '') {
+    let rawPhone = explicitPhone;
+    let role = 'parent';
+
+    if (!rawPhone && child) {
+        if (child.whatsappTarget === 'child' && child.childPhone) {
+            rawPhone = child.childPhone;
+            role = 'child';
+        } else if (child.whatsappTarget === 'father' && child.fatherPhone) {
+            rawPhone = child.fatherPhone;
+            role = 'father';
+        } else if (child.whatsappTarget === 'mother' && child.motherPhone) {
+            rawPhone = child.motherPhone;
+            role = 'mother';
+        } else if (child.motherPhone) {
+            rawPhone = child.motherPhone;
+            role = 'mother';
+        } else if (child.fatherPhone) {
+            rawPhone = child.fatherPhone;
+            role = 'father';
+        } else if (child.childPhone) {
+            rawPhone = child.childPhone;
+            role = 'child';
+        } else if (child.phone) {
+            rawPhone = child.phone;
+            role = 'parent';
+        }
+    }
+
+    const normalized = normalizePhoneNumber(rawPhone);
+    if (!normalized) {
+        return { phone: '', telHref: '', smsHref: '', whatsappHref: '', role };
+    }
+
+    const waNumber = normalized.startsWith('0') ? `2${normalized}` : normalized;
+    const isGirl = child?.gender === 'بنت';
+    const firstName = String(child?.name || '').trim().split(/\s+/)[0] || (isGirl ? 'ابنتنا' : 'ابننا');
+
+    let greeting = '';
+    if (role === 'child') {
+        greeting = isGirl
+            ? `سلام ونعمة يا ${firstName}، بنطمن عليكِ من مدرسة كينونيا للشمامسة والألحان.`
+            : `سلام ونعمة يا ${firstName}، بنطمن عليك من مدرسة كينونيا للشمامسة والألحان.`;
+    } else if (role === 'father') {
+        greeting = isGirl
+            ? `سلام ونعمة يا أستاذ، بنطمن على ابنتنا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`
+            : `سلام ونعمة يا أستاذ، بنطمن على ابننا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`;
+    } else if (role === 'mother') {
+        greeting = isGirl
+            ? `سلام ونعمة يا مدام، بنطمن على ابنتنا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`
+            : `سلام ونعمة يا مدام، بنطمن على ابننا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`;
+    } else {
+        greeting = isGirl
+            ? `سلام ونعمة، بنطمن على ابنتنا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`
+            : `سلام ونعمة، بنطمن على ابننا ${firstName} من مدرسة كينونيا للشمامسة والألحان.`;
+    }
+
+    return {
+        phone: normalized,
+        telHref: `tel:${normalized}`,
+        smsHref: `sms:${normalized}`,
+        whatsappHref: `https://wa.me/${waNumber}?text=${encodeURIComponent(greeting)}`,
+        role
+    };
+}

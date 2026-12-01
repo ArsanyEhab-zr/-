@@ -267,34 +267,122 @@ export async function cropAndNormalizeAvatar(imgElement, maxDim = 800, format = 
     return canvas.toDataURL('image/jpeg', 0.82);
 }
 
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i;
+const NON_IMAGE_EXT_REGEX = /\.(pdf|xlsx?|csv|docx?|pptx?|mp4|mov|webm|mkv|mp3|wav|zip|rar)$/i;
+const HEIC_EXT_REGEX = /\.(heic|heif)$/i;
+export const OFFLINE_BASE64_SAFE_LIMIT = 70000;
+
+/**
+ * Recognizes valid image files including Android camera captures (where `file.type === ""`)
+ * and iOS HEIC/HEIF photos, while rejecting known non-image document/video extensions.
+ */
+export function isLikelyImageFile(file) {
+    if (!file || typeof file === 'string') return false;
+    const type = String(file.type || '').trim().toLowerCase();
+    const name = String(file.name || '').trim().toLowerCase();
+    if (type.startsWith('image/')) return true;
+    if (IMAGE_EXT_REGEX.test(name)) return true;
+    if (type === '') return !name || !NON_IMAGE_EXT_REGEX.test(name);
+    return false;
+}
+
+/**
+ * Detects Apple HEIC/HEIF image files that some browser canvases cannot decode natively
+ * (so we can pass them directly to Cloudinary for server-side transcoding).
+ */
+export function isHeicImageFile(file) {
+    if (!file || typeof file === 'string') return false;
+    const type = String(file.type || '').trim().toLowerCase();
+    const name = String(file.name || '').trim().toLowerCase();
+    return type.includes('heic') || type.includes('heif') || HEIC_EXT_REGEX.test(name);
+}
+
 /**
  * Prepares a clean, sharp Base64 image from a File, Blob, or Data URI.
- * - For Cloudinary uploads: crisp 800x800 @ 0.85 quality (~40-120KB).
- * - For offline fallback: clean 480x480 @ 0.72 quality (auto-upgraded to Cloudinary when online).
+ * Uses memory-safe `URL.createObjectURL` + guaranteed `URL.revokeObjectURL` cleanup
+ * to prevent mobile RAM OOM crashes on high-megapixel camera photos.
+ * - For Cloudinary uploads: crisp 800x800 @ 0.82 quality (~40-120KB).
+ * - For offline fallback: stepped down safely below Firestore's field size limit.
  */
-export async function compressImageToBase64(file, maxWidth = 800, maxHeight = 800, quality = 0.85, format = 'image/jpeg') {
+export async function compressImageToBase64(file, maxWidth = 800, maxHeight = 800, quality = 0.82, format = 'image/jpeg') {
     if (!file) {
-        throw new Error('Invalid image file provided.');
+        throw new Error('لم يتم تحديد ملف صورة');
+    }
+
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+        if (typeof file === 'string') return file;
+        throw new Error('معالجة الصور غير متاحة في هذه البيئة');
     }
 
     const maxDim = Math.min(maxWidth, maxHeight, 960);
 
     let src = '';
+    let revokeFn = null;
+
     if (typeof file === 'string') {
         src = file;
-    } else if (file instanceof Blob) {
-        src = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onerror = reject;
-            reader.onload = (e) => resolve(e.target.result);
-            reader.readAsDataURL(file);
-        });
+    } else if (file instanceof Blob || (typeof file === 'object' && typeof file.size === 'number')) {
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            try {
+                const objectUrl = URL.createObjectURL(file);
+                src = objectUrl;
+                revokeFn = () => {
+                    try {
+                        URL.revokeObjectURL(objectUrl);
+                    } catch (_) {}
+                };
+            } catch (_) {
+                src = '';
+            }
+        }
+        if (!src) {
+            src = await new Promise((resolve, reject) => {
+                if (typeof FileReader === 'undefined') {
+                    return reject(new Error('FileReader غير متاح في هذه البيئة'));
+                }
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('فشل قراءة ملف الصورة'));
+                reader.onload = (e) => resolve(e.target.result);
+                reader.readAsDataURL(file);
+            });
+        }
     } else {
-        throw new Error('Unsupported file input type.');
+        throw new Error('نوع ملف الصورة غير مدعوم');
     }
 
-    const img = await createLoadedImage(src);
-    return await cropAndNormalizeAvatar(img, maxDim, format, quality);
+    try {
+        const img = await createLoadedImage(src);
+        return await cropAndNormalizeAvatar(img, maxDim, format, quality);
+    } finally {
+        if (typeof revokeFn === 'function') {
+            revokeFn();
+        }
+    }
+}
+
+/**
+ * Steps down dimensions & JPEG quality safely below Firestore's safe field size limit
+ * for resilient offline/fallback Base64 storage.
+ */
+export async function compressImageForOfflineStorage(file, opts = {}) {
+    const baseMaxW = opts.maxWidth || 800;
+    const baseMaxH = opts.maxHeight || baseMaxW;
+    const baseQuality = opts.quality || 0.82;
+    const steps = [
+        { w: baseMaxW, h: baseMaxH, q: baseQuality },
+        { w: Math.min(baseMaxW, 560), h: Math.min(baseMaxH, 560), q: Math.min(baseQuality, 0.72) },
+        { w: Math.min(baseMaxW, 420), h: Math.min(baseMaxH, 420), q: Math.min(baseQuality, 0.65) },
+        { w: Math.min(baseMaxW, 320), h: Math.min(baseMaxH, 320), q: Math.min(baseQuality, 0.55) }
+    ];
+
+    let lastResult = '';
+    for (const step of steps) {
+        lastResult = await compressImageToBase64(file, step.w, step.h, step.q, 'image/jpeg');
+        if (lastResult && lastResult.length < OFFLINE_BASE64_SAFE_LIMIT) {
+            return lastResult;
+        }
+    }
+    return lastResult;
 }
 
 /**

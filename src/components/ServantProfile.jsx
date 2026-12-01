@@ -415,13 +415,16 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                             </button>
                         )}
 
-                        {/* Hidden file input */}
+                        {/* Hidden file input (sr-only for in-app WebView compatibility) */}
                         <input
                             ref={fileInputRef}
                             type="file"
                             accept="image/*"
-                            className="hidden"
-                            onChange={handleImageUpload}
+                            className="sr-only"
+                            onChange={(e) => {
+                                handleImageUpload(e);
+                                e.target.value = '';
+                            }}
                         />
                     </div>
                 </div>
