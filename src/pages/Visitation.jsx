@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import { Link } from 'react-router-dom';
@@ -8,6 +8,7 @@ import useAutoSync from '../hooks/useAutoSync';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { saveAndSyncChildEdit, getCurrentServantModificationName } from '../db/sync';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import { formatLocalDate } from '../utils/serviceWeekUtils';
 
 export default function Visitation() {
     const { triggerAutoSync } = useAutoSync();
@@ -17,16 +18,27 @@ export default function Visitation() {
     const [selectedChildId, setSelectedChildId] = useState(null);
     const [isLocating, setIsLocating] = useState(false);
 
-    const today = new Date().toISOString().split('T')[0];
+    const today = formatLocalDate();
 
-    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
+    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
+    const currentServant = useMemo(() => {
+        try { return JSON.parse(localStorage.getItem('currentServant') || '{}'); } catch { return {}; }
+    }, []);
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
+    const isStageAdmin = currentSyncKey === 'STAGE_ADMIN' || currentServant?.role === 'أمين مرحلة';
+    const allowedClasses = Array.isArray(currentServant?.allowedClasses) ? currentServant.allowedClasses : [];
+
     const children = useLiveQuery(async () => {
         let kids = [];
         let active = [];
         if (isMaster) {
             kids = await db.children.toArray();
             active = getActiveValidChildren(kids);
+        } else if (isStageAdmin) {
+            kids = allowedClasses.length > 0
+                ? await db.children.where('syncKey').anyOf(allowedClasses).toArray()
+                : [];
+            active = getActiveValidChildren(kids, null, { allowedSyncKeys: allowedClasses });
         } else if (!currentSyncKey) {
             return [];
         } else {
@@ -38,7 +50,7 @@ export default function Visitation() {
             return active.filter(c => String(c.name || '').toLowerCase().includes(q));
         }
         return active;
-    }, [searchQuery, currentSyncKey, isMaster]);
+    }, [searchQuery, currentSyncKey, isMaster, isStageAdmin, allowedClasses.join(',')]);
 
     const filteredChildren = children?.filter((c) => {
         if (c.isDeleted) return false;

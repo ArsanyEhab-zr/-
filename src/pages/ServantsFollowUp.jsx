@@ -5,6 +5,7 @@ import { doc, getDoc, collection, getDocs, onSnapshot, query, where, setDoc } fr
 import { firestore } from '../db/firebase';
 import { buildCanonicalServantIndex } from '../utils/servantUtils';
 import { handleImageError } from '../utils/imageUtils';
+import { formatLocalDate, parseLocalDateNoon } from '../utils/serviceWeekUtils';
 
 export default function ServantsFollowUp() {
     const navigate = useNavigate();
@@ -31,7 +32,8 @@ export default function ServantsFollowUp() {
 
     const getArabicDateText = (dateString) => {
         try {
-            const d = new Date(dateString);
+            const d = parseLocalDateNoon(dateString);
+            if (!d) return dateString;
             const days = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
             const dayName = days[d.getDay()];
             const dd = String(d.getDate()).padStart(2, '0');
@@ -44,8 +46,18 @@ export default function ServantsFollowUp() {
     };
 
     const getSelectedDate = (date = new Date()) => {
-        const d = new Date(date);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        if (typeof date === 'string') {
+            const parsed = parseLocalDateNoon(date);
+            return parsed ? formatLocalDate(parsed) : formatLocalDate(new Date());
+        }
+        return formatLocalDate(date);
+    };
+
+    const getAttendanceSelectClass = (attendance) => {
+        if (attendance === 'حضور') return 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30';
+        if (attendance === 'غياب') return 'bg-red-500/10 text-red-400 border-red-500/30';
+        if (attendance === 'اعتذار') return 'bg-amber-500/10 text-amber-400 border-amber-500/30';
+        return 'bg-slate-800 text-slate-300 border-slate-600';
     };
 
     const [weekDate, setWeekDate] = useState(() => getSelectedDate());
@@ -122,8 +134,8 @@ export default function ServantsFollowUp() {
                     osraName: s.osraName || s.assignedOsra || s.syncKey || "غير محدد",
                     weekDate,
                     month: weekDate.substring(0, 7),
-                    attendance: "حضور",
-                    liturgy: false, preparation: false, meeting: false, visitation: false,
+                    attendance: "",
+                    liturgy: false, tasbeha: false, preparation: false, meeting: false, visitation: false,
                     confessionDate: s.confessionFather || "", activitiesService: false, activitiesDiocese: "", tasks: "", leaderNotes: "",
                     profileImage: s.photoURL || s.profilePic || s.profileImage || ""
                 };
@@ -145,6 +157,8 @@ export default function ServantsFollowUp() {
                         currentData[matchedServant.canonicalId] = { 
                             ...currentData[matchedServant.canonicalId], 
                             ...data,
+                            attendance: data.attendance || "",
+                            tasbeha: Boolean(data.tasbeha),
                             id: matchedServant.canonicalId,
                             uid: matchedServant.canonicalId
                         };
@@ -176,6 +190,7 @@ export default function ServantsFollowUp() {
                     const updated = { ...s, [field]: value };
                     if (field === 'attendance' && value !== 'حضور') {
                         updated.liturgy = false;
+                        updated.tasbeha = false;
                         updated.preparation = false;
                         updated.meeting = false;
                         updated.visitation = false;
@@ -197,12 +212,17 @@ export default function ServantsFollowUp() {
 
     const handleSave = async () => {
         const dirtyIds = Array.from(dirtyIdsRef.current);
-        const rowsToSave = dirtyIds.length > 0
-            ? servantsData.filter(s => dirtyIds.includes(s.id))
-            : servantsData.filter(s => s.id && s.id !== '_placeholder');
+        if (dirtyIds.length === 0) {
+            alert("لم تقم بتسجيل أي تغييرات بعد");
+            return;
+        }
+
+        const rowsToSave = servantsData.filter(
+            s => dirtyIds.includes(s.id) && s.id && s.id !== '_placeholder'
+        );
 
         if (rowsToSave.length === 0) {
-            alert("لا توجد بيانات لحفظها.");
+            alert("لم تقم بتسجيل أي تغييرات بعد");
             return;
         }
 
@@ -223,7 +243,13 @@ export default function ServantsFollowUp() {
                 const docId = `${weekDate}_${target.uid}`;
                 return setDoc(
                     doc(firestore, "ServantAttendance", docId),
-                    { ...target, weekDate, updatedAt: nowIso },
+                    {
+                        ...target,
+                        attendance: target.attendance || "",
+                        weekDate,
+                        month: weekDate.substring(0, 7),
+                        updatedAt: nowIso
+                    },
                     { merge: true }
                 );
             }));
@@ -308,6 +334,7 @@ export default function ServantsFollowUp() {
                                     <th className="p-4 min-w-[120px]">الأسرة</th>
                                     <th className="p-4 text-center min-w-[120px]">الحضور العام</th>
                                     <th className="p-4 text-center">قداس</th>
+                                    <th className="p-4 text-center">تسبحة</th>
                                     <th className="p-4 text-center">التحضير</th>
                                     <th className="p-4 text-center">اجتماع الخدمة</th>
                                     <th className="p-4 text-center">مشارك بالافتقاد</th>
@@ -317,7 +344,7 @@ export default function ServantsFollowUp() {
                                     <th className="p-4 min-w-[200px]">ملاحظات أمين الخدمة</th>
                                 </tr>
                                 <tr className="bg-slate-800/50 text-[10px] text-slate-400 border-b border-slate-700">
-                                    <th colSpan="9"></th>
+                                    <th colSpan="10"></th>
                                     <th className="p-2 text-center border-r border-slate-700 min-w-[100px]">الخدمة</th>
                                     <th className="p-2 text-center border-l border-slate-700 min-w-[140px]">الايبارشية</th>
                                     <th></th>
@@ -346,24 +373,28 @@ export default function ServantsFollowUp() {
                                             <select 
                                                 value={s.attendance || ''} 
                                                 onChange={e => handleUpdate(s.id, 'attendance', e.target.value)}
-                                                className={`w-full p-2 rounded-lg text-xs font-black text-center outline-none border ${s.attendance === 'حضور' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' : s.attendance === 'غياب' ? 'bg-red-500/10 text-red-400 border-red-500/30' : 'bg-amber-500/10 text-amber-400 border-amber-500/30'}`}
+                                                className={`w-full p-2 rounded-lg text-xs font-black text-center outline-none border ${getAttendanceSelectClass(s.attendance)}`}
                                             >
+                                                <option value="" className="bg-slate-800 text-slate-300">غير مسجّل</option>
                                                 <option value="حضور" className="bg-slate-800 text-emerald-400">حضور</option>
                                                 <option value="غياب" className="bg-slate-800 text-red-400">غياب</option>
                                                 <option value="اعتذار" className="bg-slate-800 text-amber-400">اعتذار</option>
                                             </select>
                                         </td>
                                         <td className="p-4 text-center">
-                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.liturgy} onChange={e => handleUpdate(s.id, 'liturgy', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
+                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.liturgy)} onChange={e => handleUpdate(s.id, 'liturgy', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
                                         </td>
                                         <td className="p-4 text-center">
-                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.preparation} onChange={e => handleUpdate(s.id, 'preparation', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
+                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.tasbeha)} onChange={e => handleUpdate(s.id, 'tasbeha', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-purple-500 focus:ring-purple-500 cursor-pointer accent-purple-500 disabled:opacity-30 disabled:cursor-not-allowed" />
                                         </td>
                                         <td className="p-4 text-center">
-                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.meeting} onChange={e => handleUpdate(s.id, 'meeting', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
+                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.preparation)} onChange={e => handleUpdate(s.id, 'preparation', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
                                         </td>
                                         <td className="p-4 text-center">
-                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.visitation} onChange={e => handleUpdate(s.id, 'visitation', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
+                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.meeting)} onChange={e => handleUpdate(s.id, 'meeting', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
+                                        </td>
+                                        <td className="p-4 text-center">
+                                            <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.visitation)} onChange={e => handleUpdate(s.id, 'visitation', e.target.checked)} className="w-5 h-5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500 cursor-pointer accent-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed" />
                                         </td>
                                         <td className="p-4 text-center">
                                             <input type="date" value={s.confessionDate || ''} onChange={e => handleUpdate(s.id, 'confessionDate', e.target.value)} className="bg-slate-800 border border-slate-600 text-slate-300 rounded-lg p-2 text-xs font-bold w-full outline-none focus:border-emerald-500" />
@@ -398,8 +429,9 @@ export default function ServantsFollowUp() {
                                     <select 
                                         value={s.attendance || ''} 
                                         onChange={e => handleUpdate(s.id, 'attendance', e.target.value)}
-                                        className={`p-1.5 rounded-lg text-xs font-black text-center outline-none border ${s.attendance === 'حضور' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' : s.attendance === 'غياب' ? 'bg-red-500/10 text-red-400 border-red-500/30' : 'bg-amber-500/10 text-amber-400 border-amber-500/30'}`}
+                                        className={`p-1.5 rounded-lg text-xs font-black text-center outline-none border ${getAttendanceSelectClass(s.attendance)}`}
                                     >
+                                        <option value="" className="bg-slate-800 text-slate-300">غير مسجّل</option>
                                         <option value="حضور" className="bg-slate-800 text-emerald-400">حضور</option>
                                         <option value="غياب" className="bg-slate-800 text-red-400">غياب</option>
                                         <option value="اعتذار" className="bg-slate-800 text-amber-400">اعتذار</option>
@@ -408,19 +440,23 @@ export default function ServantsFollowUp() {
                                 <div className="grid grid-cols-2 gap-3 mb-4 text-sm text-slate-300 font-bold">
                                     <label className={`flex items-center gap-2 justify-between p-2 rounded-lg ${s.attendance === 'حضور' ? 'bg-slate-800' : 'bg-slate-800/50 opacity-50'}`}>
                                         <span>قداس</span>
-                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.liturgy} onChange={e => handleUpdate(s.id, 'liturgy', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
+                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.liturgy)} onChange={e => handleUpdate(s.id, 'liturgy', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
+                                    </label>
+                                    <label className={`flex items-center gap-2 justify-between p-2 rounded-lg ${s.attendance === 'حضور' ? 'bg-slate-800' : 'bg-slate-800/50 opacity-50'}`}>
+                                        <span>تسبحة</span>
+                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.tasbeha)} onChange={e => handleUpdate(s.id, 'tasbeha', e.target.checked)} className="w-5 h-5 accent-purple-500" />
                                     </label>
                                     <label className={`flex items-center gap-2 justify-between p-2 rounded-lg ${s.attendance === 'حضور' ? 'bg-slate-800' : 'bg-slate-800/50 opacity-50'}`}>
                                         <span>التحضير</span>
-                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.preparation} onChange={e => handleUpdate(s.id, 'preparation', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
+                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.preparation)} onChange={e => handleUpdate(s.id, 'preparation', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
                                     </label>
                                     <label className={`flex items-center gap-2 justify-between p-2 rounded-lg ${s.attendance === 'حضور' ? 'bg-slate-800' : 'bg-slate-800/50 opacity-50'}`}>
                                         <span>الاجتماع</span>
-                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.meeting} onChange={e => handleUpdate(s.id, 'meeting', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
+                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.meeting)} onChange={e => handleUpdate(s.id, 'meeting', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
                                     </label>
                                     <label className={`flex items-center gap-2 justify-between p-2 rounded-lg ${s.attendance === 'حضور' ? 'bg-slate-800' : 'bg-slate-800/50 opacity-50'}`}>
                                         <span>الافتقاد</span>
-                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={s.visitation} onChange={e => handleUpdate(s.id, 'visitation', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
+                                        <input type="checkbox" disabled={s.attendance !== 'حضور'} checked={Boolean(s.visitation)} onChange={e => handleUpdate(s.id, 'visitation', e.target.checked)} className="w-5 h-5 accent-emerald-500" />
                                     </label>
                                 </div>
                                 <div className="mb-4">

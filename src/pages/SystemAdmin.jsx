@@ -338,7 +338,9 @@ export default function SystemAdmin() {
             assignedOsra: newServant.assignedOsra || "",
             syncKey: newServant.syncKey || "",
             password: newServant.password || "",
-            allowedClasses: newServant.allowedClasses || []
+            allowedClasses: newServant.allowedClasses || [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
         };
         const cleanServantObj = JSON.parse(JSON.stringify(newServantObj));
         const updatedServants = [...(form.servants || []), cleanServantObj];
@@ -399,7 +401,8 @@ export default function SystemAdmin() {
                 syncKey: targetSyncKey || "",
                 email: request.email || "",
                 profileImage: request.profileImage || "",
-                createdAt: new Date().toISOString()
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
             };
             
             // 1. إضافة الخادم لمجموعة servants في الفايربيز وإعطائه uid حقيقي

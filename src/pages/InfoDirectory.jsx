@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import { Link } from 'react-router-dom';
@@ -13,15 +13,33 @@ export default function InfoDirectory() {
     const [searchQuery, setSearchQuery] = useState("");
     const [selectedMonthFilter, setSelectedMonthFilter] = useState("all");
 
-    // عزل البيانات: كل أسرة تشوف أطفالها بس
-    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
-    const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
+    // عزل البيانات: كل أسرة تشوف أطفالها بس (مع دعم أمين المرحلة)
+    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
+    const currentServant = useMemo(() => {
+        try {
+            return JSON.parse(localStorage.getItem('currentServant') || '{}');
+        } catch {
+            return {};
+        }
+    }, []);
+    const isStageAdmin = currentSyncKey === 'STAGE_ADMIN' || currentServant?.role === 'أمين مرحلة';
+    const isMaster =
+        currentSyncKey === 'MASTER_ACCESS' ||
+        currentSyncKey === 'ADMIN_MODE' ||
+        isStageAdmin ||
+        currentServant?.role === 'كاهن' ||
+        currentServant?.role === 'أدمن مساعد' ||
+        currentServant?.role === 'Super Admin';
+    const allowedClasses = Array.isArray(currentServant?.allowedClasses) ? currentServant.allowedClasses : [];
+    const allowedClassesKey = allowedClasses.join(',');
+
     const children = useLiveQuery(async () => {
         let kids = [];
         let active = [];
         if (isMaster) {
             kids = await db.children.toArray();
-            active = getActiveValidChildren(kids);
+            const allowed = isStageAdmin ? allowedClasses : undefined;
+            active = getActiveValidChildren(kids, null, { allowedSyncKeys: allowed });
         } else if (!currentSyncKey) {
             return [];
         } else {
@@ -35,7 +53,7 @@ export default function InfoDirectory() {
             });
         }
         return active;
-    }, [searchQuery, currentSyncKey, isMaster]);
+    }, [searchQuery, currentSyncKey, isMaster, isStageAdmin, allowedClassesKey]);
 
     // دالة لاستخراج شهر الميلاد للفلترة
     const getBirthMonth = (child) => {

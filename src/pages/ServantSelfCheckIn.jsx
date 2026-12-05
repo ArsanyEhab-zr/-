@@ -4,27 +4,21 @@ import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { useNavigate } from 'react-router-dom';
 import { handleImageError, getServantRawPhoto } from '../utils/imageUtils';
+import { formatLocalDate, getServiceWeekFriday } from '../utils/serviceWeekUtils';
 
 export default function ServantSelfCheckIn() {
     const navigate = useNavigate();
     const [isSaving, setIsSaving] = useState(false);
     const [showSuccess, setShowSuccess] = useState(false);
-    
-    // Helper to get current date as a string "YYYY-MM-DD"
-    const getLocalYYYYMMDD = (d = new Date()) => {
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    };
-    
-    const today = new Date();
-    const todayMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
-    
+
     // Read current logged in servant
     const currentServant = JSON.parse(localStorage.getItem('currentServant') || '{"name":"مينا مجدي"}');
 
-    const weekDate = getLocalYYYYMMDD();
+    // Anchor check-ins to the Service Week Friday so Thursday Tasbeha merges with Friday Service
+    const weekDate = getServiceWeekFriday(formatLocalDate());
     const [year, month, dayStr] = weekDate.split('-');
     const displayDate = `${dayStr}/${month}/${year}`;
-    const monthYear = todayMonth; // Ensure month reflects the actual check-in month
+    const monthYear = weekDate.substring(0, 7);
     const docId = `${weekDate}_${currentServant.uid || currentServant.phone}`; // fallback to phone if no uid yet
 
     const [record, setRecord] = useState({
@@ -34,7 +28,7 @@ export default function ServantSelfCheckIn() {
         name: currentServant.name || "خادم",
         weekDate,
         month: monthYear,
-        attendance: "حضور",
+        attendance: "",
         liturgy: false,
         tasbeha: false,
         preparation: false,
@@ -51,7 +45,12 @@ export default function ServantSelfCheckIn() {
         const docRef = doc(firestore, "ServantAttendance", docId);
         const unsubscribe = onSnapshot(docRef, (snap) => {
             if (snap.exists()) {
-                setRecord(prev => ({ ...prev, ...snap.data() }));
+                const data = snap.data();
+                setRecord(prev => ({
+                    ...prev,
+                    ...data,
+                    attendance: data.attendance || ""
+                }));
             }
         });
         return () => unsubscribe();
@@ -77,13 +76,23 @@ export default function ServantSelfCheckIn() {
             return;
         }
 
+        if (!record.attendance || !['حضور', 'غياب', 'اعتذار'].includes(record.attendance)) {
+            alert("يرجى تحديد حالتك أولاً (حاضر / غائب / اعتذار)");
+            return;
+        }
+
         setIsSaving(true);
         try {
             // 2. Write to unified Firebase path
             const docRef = doc(firestore, "ServantAttendance", docId);
             
             // Clean undefined values before sending to Firestore
-            const cleanRecord = { ...record };
+            const cleanRecord = {
+                ...record,
+                weekDate,
+                month: monthYear,
+                updatedAt: new Date().toISOString()
+            };
             Object.keys(cleanRecord).forEach(key => {
                 if (cleanRecord[key] === undefined) {
                     cleanRecord[key] = "";
@@ -177,6 +186,11 @@ export default function ServantSelfCheckIn() {
 
                 {/* Main Attendance Toggle */}
                 <div className="mb-8">
+                    {record.attendance === '' && (
+                        <div className="mb-3 px-4 py-2.5 rounded-2xl bg-slate-900 border border-slate-700 text-slate-300 text-xs font-black text-center">
+                            غير مسجّل بعد — اختر حالتك بالأسفل
+                        </div>
+                    )}
                     <button 
                         onClick={() => handleUpdate('attendance', record.attendance === 'حضور' ? 'غياب' : 'حضور')}
                         className={`w-full p-6 rounded-[2.5rem] flex items-center justify-between border-2 transition-all duration-300 shadow-xl
@@ -188,7 +202,15 @@ export default function ServantSelfCheckIn() {
                             </div>
                             <div className="text-right">
                                 <span className={`block text-xl font-black transition-colors ${record.attendance === 'حضور' ? 'text-white' : 'text-slate-300'}`}>أنا حاضر اليوم</span>
-                                <span className={`text-xs font-bold ${record.attendance === 'حضور' ? 'text-emerald-100' : 'text-slate-500'}`}>متواجد بالخدمة</span>
+                                <span className={`text-xs font-bold ${record.attendance === 'حضور' ? 'text-emerald-100' : 'text-slate-400'}`}>
+                                    {record.attendance === 'حضور'
+                                        ? 'متواجد بالخدمة'
+                                        : record.attendance === 'غياب'
+                                            ? 'مسجّل كغائب'
+                                            : record.attendance === 'اعتذار'
+                                                ? 'مسجّل باعتذار مسبق'
+                                                : 'اضغط لتأكيد حضورك بالخدمة'}
+                                </span>
                             </div>
                         </div>
                         <div className={`w-14 h-8 rounded-full transition-colors flex items-center px-1 ${record.attendance === 'حضور' ? 'bg-emerald-400' : 'bg-slate-700'}`}>

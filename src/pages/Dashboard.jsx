@@ -22,8 +22,16 @@ import {
     safePurgeLocalChild,
     saveAndSyncChildEdit,
     softDeleteChildWithSync,
-    getCurrentServantModificationName
+    getCurrentServantModificationName,
+    pushSingleDirtyChildToCloud
 } from '../db/sync';
+import { beginActiveUpload, endActiveUpload } from '../db/syncState';
+import { isStrictAdminSession } from '../utils/adminAuth';
+import {
+    formatLocalDate,
+    getAttendanceServiceWeekId,
+    getFridaysOfMonth
+} from '../utils/serviceWeekUtils';
 import {
     normalizeArabicName,
     matchesArabicSearchQuery,
@@ -66,13 +74,24 @@ const getSettings = () => {
 export default function Dashboard() {
     const [currentView, setCurrentView] = useState('menu');
     const [appSettings, setAppSettings] = useState(getSettings());
-    const currentSyncKey = localStorage.getItem('currentSyncKey');
+    const currentSyncKey = (localStorage.getItem('currentSyncKey') || '').trim();
+    const canAccessServantsHub = isStrictAdminSession();
     const currentServantObj = useMemo(() => {
         try {
             return JSON.parse(localStorage.getItem('currentServant') || '{}');
         } catch (e) {
             return {};
         }
+    }, []);
+
+    useEffect(() => {
+        const handleAppSettingsUpdated = () => {
+            setAppSettings(getSettings());
+        };
+        window.addEventListener('appSettings-updated', handleAppSettingsUpdated);
+        return () => {
+            window.removeEventListener('appSettings-updated', handleAppSettingsUpdated);
+        };
     }, []);
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || 
                      currentSyncKey === 'ADMIN_MODE' || 
@@ -154,8 +173,8 @@ export default function Dashboard() {
                     if (!rec || !rec.date || !rec.childId) continue;
                     const cleanDate = String(rec.date).trim();
                     const cleanChildId = String(rec.childId).trim();
-                    const cleanType = String(rec.type || 'service').trim().toLowerCase();
-                    const key = `${cleanDate}_${cleanChildId}_${cleanType}`;
+                    const sessionToken = String(rec.sessionId || rec.sessionKey || rec.type || 'service').trim().toLowerCase();
+                    const key = `${cleanDate}_${cleanChildId}_${sessionToken}`;
 
                     if (!groups.has(key)) {
                         groups.set(key, []);
@@ -395,6 +414,14 @@ export default function Dashboard() {
                                 </>
                             )}
 
+                            {canAccessServantsHub && (
+                                <Link to="/admin/servants-hub" className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group">
+                                    <div className="w-16 h-16 bg-[#162447] text-[#F4D078] rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md border border-[#C8942E]/40"><UserCheck size={30} /></div>
+                                    <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">فصل الخدام</h2>
+                                    <p className="text-xs font-bold text-[#6E5329] mt-1">سجلات الخدام، الحضور، والبيانات الخاصة</p>
+                                </Link>
+                            )}
+
                             <button onClick={() => setCurrentView('kids')} className="coptic-card p-6 rounded-[2rem] flex flex-col items-center text-center group cursor-pointer">
                                 <div className="w-16 h-16 bg-[#0284C7] text-white rounded-2xl flex items-center justify-center mb-3 group-hover:scale-105 transition-transform shadow-md"><Users size={30} /></div>
                                 <h2 className="text-lg sm:text-xl font-black text-[#1B2A59]">مرايا المخدومين</h2>
@@ -431,9 +458,10 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
     const total = childrenData.length;
     const boys = childrenData.filter(c => c.gender !== 'بنت').length;
     const girls = childrenData.filter(c => c.gender === 'بنت').length;
-    const today = new Date().toISOString().split('T')[0];
+    const today = formatLocalDate();
 
-    const currentYear = new Date().getFullYear();
+    const nowDate = new Date();
+    const currentYear = nowDate.getFullYear();
     
     const validChildIds = useMemo(() => 
         new Set((childrenData || []).filter(c => !c.isDeleted).map(c => String(c.id).trim())),
@@ -441,8 +469,14 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
     );
 
     const attendanceData = useLiveQuery(async () => {
+        const yearPrefix = String(currentYear);
         const rawAtt = await db.attendance
-            .filter(a => a.date && a.date.startsWith(currentYear.toString()) && !a.isDeleted)
+            .filter((a) => {
+                if (!a || a.isDeleted) return false;
+                const weekId = getAttendanceServiceWeekId(a);
+                const rawDate = String(a.date || '').trim();
+                return (weekId && weekId.startsWith(yearPrefix)) || rawDate.startsWith(yearPrefix);
+            })
             .toArray();
         
         const scopedRaw = rawAtt.filter(rec => {
@@ -457,10 +491,10 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
 
         const bestByKey = new Map();
         for (const record of scopedRaw) {
-            const cleanDate = String(record.date).trim();
-            const cleanChildId = String(record.childId).trim();
-            const cleanType = String(record.type || 'service').trim().toLowerCase();
-            const compositeKey = `${cleanDate}_${cleanChildId}_${cleanType}`;
+            const cleanDate = String(record.date || '').trim();
+            const cleanChildId = String(record.childId || '').trim();
+            const sessionToken = String(record.sessionId || record.sessionKey || record.type || 'service').trim().toLowerCase();
+            const compositeKey = `${cleanDate}_${cleanChildId}_${sessionToken}`;
             const existing = bestByKey.get(compositeKey);
             if (!existing || parseTimestampMs(record.updatedAt) > parseTimestampMs(existing.updatedAt)) {
                 bestByKey.set(compositeKey, record);
@@ -469,32 +503,16 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
         return Array.from(bestByKey.values());
     }, [currentYear, validChildIds, activeClassKey]) || [];
 
-    const getFridaysOfCurrentMonth = () => {
-        const d = new Date();
-        const year = d.getFullYear();
-        const month = d.getMonth();
-        const fridays = [];
-        const date = new Date(year, month, 1);
-        while (date.getMonth() === month) {
-            if (date.getDay() === 5) {
-                const localDate = new Date(date.getTime() - (date.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
-                fridays.push(localDate);
-            }
-            date.setDate(date.getDate() + 1);
-        }
-        return fridays;
-    };
+    const monthFridays = getFridaysOfMonth(nowDate.getFullYear(), nowDate.getMonth());
 
-    const monthFridays = getFridaysOfCurrentMonth();
-
-    const getUniqueAttendanceCount = (dateStr, typeStr) => {
+    const getUniqueAttendanceCount = (fridayWeekId, typeStr) => {
         const matched = new Set();
         const targetType = String(typeStr || 'service').trim().toLowerCase();
         for (const rec of attendanceData) {
             if (rec.isDeleted || rec.status === 'absent') continue;
             const recType = String(rec.type || 'service').trim().toLowerCase();
-            const recChildId = String(rec.childId).trim();
-            if (rec.date === dateStr && recType === targetType && validChildIds.has(recChildId)) {
+            const recChildId = String(rec.childId || '').trim();
+            if (getAttendanceServiceWeekId(rec) === fridayWeekId && recType === targetType && validChildIds.has(recChildId)) {
                 matched.add(recChildId);
             }
         }
@@ -629,7 +647,7 @@ function StatsView({ childrenData, appSettings, activeClassKey }) {
         }
     };
 
-    const currentSyncKey = localStorage.getItem('currentSyncKey');
+    const currentSyncKey = (localStorage.getItem('currentSyncKey') || '').trim();
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE' || currentSyncKey === 'STAGE_ADMIN';
     const currentServantObj = JSON.parse(localStorage.getItem('currentServant') || '{}');
     const resolvedClass = activeClassKey ? resolveChildClassInfo(activeClassKey, appSettings) : null;
@@ -886,21 +904,47 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
             return;
         }
         setIsCompressingImage(true);
+        beginActiveUpload();
         try {
             const imageResult = await uploadImageToCloudinary(file, 'image');
             if (imageResult) {
                 setFormChild(prev => ({ ...prev, profilePic: imageResult, photoExplicitlyRemoved: false }));
+                if (editingChild && editingChild.id) {
+                    const modifier = getCurrentServantModificationName();
+                    const saved = await saveAndSyncChildEdit(
+                        editingChild.id,
+                        {
+                            profilePic: imageResult,
+                            photoExplicitlyRemoved: false,
+                            lastModifiedBy: modifier,
+                            updatedAt: Date.now(),
+                            isDirty: true
+                        },
+                        modifier
+                    );
+                    if (!saved) {
+                        alert("تم رفع الصورة ولكن تعذر حفظها مباشرة في سجل المخدوم، اضغط حفظ المخدوم لتأكيد الحفظ.");
+                    } else {
+                        setEditingChild(prev => prev ? { ...prev, profilePic: imageResult, photoExplicitlyRemoved: false } : prev);
+                        triggerAutoSync();
+                    }
+                }
             }
         } catch (err) {
             console.error("Image upload error:", err);
             alert(err?.message || "تعذر رفع الصورة حالياً، يرجى التأكد من الاتصال والمحاولة مرة أخرى.");
         } finally {
+            endActiveUpload();
             setIsCompressingImage(false);
         }
     };
 
     const handleSave = async (e) => {
         e.preventDefault();
+        if (isCompressingImage) {
+            alert('انتظر انتهاء رفع الصورة أولاً...');
+            return;
+        }
         if (!formChild.name) return alert("اكتب اسم المخدوم الأول!");
 
         if (!editingChild && duplicateNameMatches.length > 0) {
@@ -929,7 +973,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
 
         const now = Date.now();
         const modifier = getCurrentServantModificationName();
-        const currentSyncKey = localStorage.getItem('currentSyncKey');
+        const currentSyncKey = (localStorage.getItem('currentSyncKey') || '').trim();
         const rawTargetKey = formChild.syncKey || editingChild?.syncKey || activeClassKey || (
             (currentSyncKey && currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN')
                 ? currentSyncKey
@@ -941,37 +985,86 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
             return alert("يرجى اختيار الفصل / الأسرة التابع لها المخدوم أولاً!");
         }
 
+        const explicitPhotoRemoved = isValidProfilePic(formChild.profilePic)
+            ? false
+            : Boolean(formChild.photoExplicitlyRemoved);
+
         const childDataToSave = {
             ...formChild,
             birthMonth: bMonth,
             syncKey: targetSyncKey,
+            photoExplicitlyRemoved: explicitPhotoRemoved,
+            deleted: false,
+            isDeleted: false,
+            mergedIntoCode: null,
             lastModifiedBy: modifier,
             updatedAt: now,
-            isDirty: true,
-            isDeleted: false
+            isDirty: true
         };
 
         if (editingChild) {
             delete childDataToSave.id;
-            await saveAndSyncChildEdit(editingChild.id, childDataToSave, modifier);
+            const saved = await saveAndSyncChildEdit(editingChild.id, childDataToSave, modifier);
+            if (!saved) {
+                alert('تعذر حفظ التعديلات على سجل المخدوم، يرجى المحاولة مرة أخرى.');
+                return;
+            }
             setEditingChild(null);
-        } else {
-            const newId = generateChildId(formChild.gender);
-            await db.children.put({
-                ...childDataToSave,
-                id: newId,
-                streak: 0,
-                gotClothes: false,
-                lastModifiedBy: modifier,
-                updatedAt: now,
-                isDirty: true,
-                isDeleted: false
-            });
-            setIsAdding(false);
+            setFormChild(emptyChild);
+            triggerAutoSync();
+            alert(
+                typeof navigator !== 'undefined' && navigator.onLine
+                    ? 'تم حفظ المخدوم ومزامنته مع السحابة بنجاح'
+                    : 'تم الحفظ محلياً — سيتم الرفع تلقائياً عند توفر الاتصال'
+            );
+            return;
         }
+
+        const existingIdsSet = new Set((childrenData || []).map(c => String(c.id)));
+        try {
+            const dbKeys = await db.children.toCollection().primaryKeys();
+            for (const key of dbKeys) {
+                existingIdsSet.add(String(key));
+            }
+        } catch {
+            // Fall back to in-memory childrenData IDs
+        }
+
+        const newId = generateChildId(formChild.gender, new Date().getFullYear(), existingIdsSet);
+        const newChildRecord = {
+            ...childDataToSave,
+            id: newId,
+            streak: 0,
+            gotClothes: false,
+            photoExplicitlyRemoved: explicitPhotoRemoved,
+            deleted: false,
+            isDeleted: false,
+            mergedIntoCode: null,
+            lastModifiedBy: modifier,
+            updatedAt: now,
+            isDirty: true
+        };
+        await db.children.put(newChildRecord);
+
+        let pushedToCloud = false;
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+            try {
+                const pushRes = await pushSingleDirtyChildToCloud(newChildRecord, targetSyncKey);
+                pushedToCloud = Boolean(pushRes?.pushed);
+            } catch (pushErr) {
+                console.warn('[Dashboard] Immediate cloud push for new child deferred:', pushErr?.message);
+                pushedToCloud = false;
+            }
+        }
+
+        setIsAdding(false);
         setFormChild(emptyChild);
         triggerAutoSync();
-        alert("تم الحفظ والمزامنة بنجاح! ");
+        alert(
+            pushedToCloud
+                ? 'تم حفظ المخدوم ومزامنته مع السحابة بنجاح'
+                : 'تم الحفظ محلياً — سيتم الرفع تلقائياً عند توفر الاتصال'
+        );
     };
 
     const handleDelete = async (id) => {
@@ -1007,7 +1100,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-slate-500 ml-1">الاسم رباعي *</label>
-                            <input type="text" value={formChild.name || ''} onChange={e => setFormChild({ ...formChild, name: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" required />
+                            <input type="text" value={formChild.name || ''} onChange={e => setFormChild(prev => ({ ...prev, name: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" required />
                             {!editingChild && duplicateNameMatches.length > 0 && (
                                 <div className="mt-2 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold flex items-start gap-2">
                                     <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
@@ -1021,7 +1114,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                                 <label className="text-xs font-bold text-indigo-600 ml-1">الفصل / الأسرة التابع لها *</label>
                                 <select
                                     value={formChild.syncKey || editingChild?.syncKey || activeClassKey || ''}
-                                    onChange={e => setFormChild({ ...formChild, syncKey: e.target.value })}
+                                    onChange={e => setFormChild(prev => ({ ...prev, syncKey: e.target.value }))}
                                     className="w-full p-4 bg-indigo-50 border border-indigo-200 rounded-xl font-black text-indigo-900 focus:ring-2 focus:ring-indigo-500"
                                     required
                                 >
@@ -1039,75 +1132,75 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                             <label className="text-xs font-bold text-slate-500 ml-1">النوع</label>
                             <div className="flex gap-2 h-13.5">
                                 {["ولد", "بنت"].map(g => (
-                                    <button type="button" key={g} onClick={() => setFormChild({ ...formChild, gender: g })} className={`flex-1 rounded-xl font-black transition-all ${formChild.gender === g ? 'bg-indigo-600 text-white shadow-md' : 'bg-slate-100 text-slate-500'}`}>{g}</button>
+                                    <button type="button" key={g} onClick={() => setFormChild(prev => ({ ...prev, gender: g }))} className={`flex-1 rounded-xl font-black transition-all ${formChild.gender === g ? 'bg-indigo-600 text-white shadow-md' : 'bg-slate-100 text-slate-500'}`}>{g}</button>
                                 ))}
                             </div>
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><Calendar size={12} /> تاريخ الميلاد</label>
-                            <input type="text" placeholder="مثال: 15 اغسطس 2016" value={formChild.birthDate || ''} onChange={e => setFormChild({ ...formChild, birthDate: e.target.value })} className="w-full h-13.5 px-4 bg-slate-50 border border-slate-200 rounded-xl font-bold" />
+                            <input type="text" placeholder="مثال: 15 اغسطس 2016" value={formChild.birthDate || ''} onChange={e => setFormChild(prev => ({ ...prev, birthDate: e.target.value }))} className="w-full h-13.5 px-4 bg-slate-50 border border-slate-200 rounded-xl font-bold" />
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><Phone size={12} /> تليفون الأم</label>
-                            <input type="tel" value={formChild.motherPhone || ''} onChange={e => setFormChild({ ...formChild, motherPhone: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
+                            <input type="tel" value={formChild.motherPhone || ''} onChange={e => setFormChild(prev => ({ ...prev, motherPhone: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><Phone size={12} /> تليفون الأب</label>
-                            <input type="tel" value={formChild.fatherPhone || ''} onChange={e => setFormChild({ ...formChild, fatherPhone: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
+                            <input type="tel" value={formChild.fatherPhone || ''} onChange={e => setFormChild(prev => ({ ...prev, fatherPhone: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><Phone size={12} /> تليفون المخدوم (شخصي)</label>
-                            <input type="tel" value={formChild.childPhone || ''} onChange={e => setFormChild({ ...formChild, childPhone: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
+                            <input type="tel" value={formChild.childPhone || ''} onChange={e => setFormChild(prev => ({ ...prev, childPhone: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold text-left" dir="ltr" />
                         </div>
 
                         <div className="space-y-1 md:col-span-2 bg-green-50 p-3 rounded-xl border border-green-100">
                             <label className="text-xs font-black text-green-800 ml-1 mb-2 block">رقم الواتساب الأساسي للافتقاد؟</label>
                             <div className="flex gap-4">
                                 <label className="flex items-center gap-2 text-sm font-bold text-green-700 cursor-pointer">
-                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'mother'} onChange={() => setFormChild({ ...formChild, whatsappTarget: 'mother' })} className="accent-green-600 w-4 h-4" /> رقم الأم
+                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'mother'} onChange={() => setFormChild(prev => ({ ...prev, whatsappTarget: 'mother' }))} className="accent-green-600 w-4 h-4" /> رقم الأم
                                 </label>
                                 <label className="flex items-center gap-2 text-sm font-bold text-green-700 cursor-pointer">
-                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'father'} onChange={() => setFormChild({ ...formChild, whatsappTarget: 'father' })} className="accent-green-600 w-4 h-4" /> رقم الأب
+                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'father'} onChange={() => setFormChild(prev => ({ ...prev, whatsappTarget: 'father' }))} className="accent-green-600 w-4 h-4" /> رقم الأب
                                 </label>
                                 <label className="flex items-center gap-2 text-sm font-bold text-green-700 cursor-pointer">
-                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'child'} onChange={() => setFormChild({ ...formChild, whatsappTarget: 'child' })} className="accent-green-600 w-4 h-4" /> رقم المخدوم
+                                    <input type="radio" name="whatsappTarget" checked={formChild.whatsappTarget === 'child'} onChange={() => setFormChild(prev => ({ ...prev, whatsappTarget: 'child' }))} className="accent-green-600 w-4 h-4" /> رقم المخدوم
                                 </label>
                             </div>
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-indigo-600 ml-1 flex items-center gap-1"><MapPin size={12} /> المنطقة (مثال: العصافرة)</label>
-                            <input type="text" value={formChild.address || ''} onChange={e => setFormChild({ ...formChild, address: e.target.value })} className="w-full p-4 bg-indigo-50 border border-indigo-100 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" />
+                            <input type="text" value={formChild.address || ''} onChange={e => setFormChild(prev => ({ ...prev, address: e.target.value }))} className="w-full p-4 bg-indigo-50 border border-indigo-100 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" />
                         </div>
 
                         <div className="space-y-1">
                             <label className="text-xs font-bold text-blue-600 ml-1 flex items-center gap-1"><MapIcon size={12} /> لوكيشن البيت (GPS Link)</label>
-                            <input type="url" value={formChild.gpsLink || ''} onChange={e => setFormChild({ ...formChild, gpsLink: e.target.value })} className="w-full p-4 bg-blue-50 border border-blue-100 rounded-xl font-bold text-left" dir="ltr" />
+                            <input type="url" value={formChild.gpsLink || ''} onChange={e => setFormChild(prev => ({ ...prev, gpsLink: e.target.value }))} className="w-full p-4 bg-blue-50 border border-blue-100 rounded-xl font-bold text-left" dir="ltr" />
                         </div>
 
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-indigo-600 ml-1 flex items-center gap-1"><MapPin size={12} /> العنوان التفصيلي (وصف البيت)</label>
-                            <textarea value={formChild.detailedAddress || ''} onChange={e => setFormChild({ ...formChild, detailedAddress: e.target.value })} className="w-full p-4 bg-indigo-50 border border-indigo-100 rounded-xl font-bold min-h-20" placeholder="مثال: شارع صيدلية ملكه عمارة 38 الدور الرابع..."></textarea>
+                            <textarea value={formChild.detailedAddress || ''} onChange={e => setFormChild(prev => ({ ...prev, detailedAddress: e.target.value }))} className="w-full p-4 bg-indigo-50 border border-indigo-100 rounded-xl font-bold min-h-20" placeholder="مثال: شارع صيدلية ملكه عمارة 38 الدور الرابع..."></textarea>
                         </div>
 
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><Briefcase size={12} /> وظيفة الأب</label>
-                            <input type="text" value={formChild.fatherJob || ''} onChange={e => setFormChild({ ...formChild, fatherJob: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold" />
+                            <input type="text" value={formChild.fatherJob || ''} onChange={e => setFormChild(prev => ({ ...prev, fatherJob: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold" />
                         </div>
 
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-slate-500 ml-1 flex items-center gap-1"><UserPlus size={12} /> أب الاعتراف</label>
-                            <input type="text" value={formChild.fatherConfessor || ''} onChange={e => setFormChild({ ...formChild, fatherConfessor: e.target.value })} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" placeholder="مثال: أبونا..." />
+                            <input type="text" value={formChild.fatherConfessor || ''} onChange={e => setFormChild(prev => ({ ...prev, fatherConfessor: e.target.value }))} className="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:ring-2 focus:ring-indigo-400" placeholder="مثال: أبونا..." />
                         </div>
 
                         {formChild.gender === 'ولد' && (
                             <div className="space-y-3 md:col-span-2 bg-indigo-50 p-4 rounded-2xl border border-indigo-100 mt-2">
                                 <label className="flex items-center gap-2 text-sm font-black text-indigo-800 cursor-pointer">
-                                    <input type="checkbox" checked={formChild.isOrdained || false} onChange={e => setFormChild({ ...formChild, isOrdained: e.target.checked })} className="accent-indigo-600 w-5 h-5 rounded-md" />
+                                    <input type="checkbox" checked={formChild.isOrdained || false} onChange={e => setFormChild(prev => ({ ...prev, isOrdained: e.target.checked }))} className="accent-indigo-600 w-5 h-5 rounded-md" />
                                     مرسوم شماس؟
                                 </label>
                                 
@@ -1116,7 +1209,7 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
                                         <label className="text-xs font-bold text-indigo-600 ml-1 mb-2 block">الرتبة الشماسية</label>
                                         <div className="flex flex-wrap gap-2">
                                             {['إبصالتس (مرتل)', 'أغناسطس (قارئ)', 'إيبودياكون (مساعد شماس)'].map(rank => (
-                                                <button type="button" key={rank} onClick={() => setFormChild({ ...formChild, ordinationRank: rank })} className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${formChild.ordinationRank === rank ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-indigo-700 border border-indigo-200 hover:bg-indigo-100'}`}>
+                                                <button type="button" key={rank} onClick={() => setFormChild(prev => ({ ...prev, ordinationRank: rank }))} className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${formChild.ordinationRank === rank ? 'bg-indigo-600 text-white shadow-md' : 'bg-white text-indigo-700 border border-indigo-200 hover:bg-indigo-100'}`}>
                                                     {rank}
                                                 </button>
                                             ))}
@@ -1128,14 +1221,26 @@ function KidsManagerView({ childrenData, activeClassKey, allOsras = [], appSetti
 
                         <div className="space-y-1 md:col-span-2">
                             <label className="text-xs font-bold text-amber-600 ml-1 flex items-center gap-1"><StickyNote size={12} /> ملاحظات هامة</label>
-                            <textarea value={formChild.specialNotes || ''} onChange={e => setFormChild({ ...formChild, specialNotes: e.target.value })} className="w-full p-4 bg-amber-50 border border-amber-100 rounded-xl font-bold min-h-25"></textarea>
+                            <textarea value={formChild.specialNotes || ''} onChange={e => setFormChild(prev => ({ ...prev, specialNotes: e.target.value }))} className="w-full p-4 bg-amber-50 border border-amber-100 rounded-xl font-bold min-h-25"></textarea>
                         </div>
                     </div>
 
                     <div className="flex gap-2 pt-4 border-t border-slate-100">
                         <button type="button" onClick={() => { setIsAdding(false); setEditingChild(null); setFormChild(emptyChild); }} className="flex-1 py-4 rounded-xl font-black bg-slate-100 text-slate-600 hover:bg-slate-200 transition-colors">إلغاء</button>
-                        <button type="submit" className="flex-2 py-4 rounded-xl font-black bg-indigo-600 text-white shadow-md hover:bg-indigo-700 transition-colors flex justify-center items-center gap-2">
-                            <Save size={20} /> حفظ المخدوم
+                        <button
+                            type="submit"
+                            disabled={isCompressingImage}
+                            className="flex-2 py-4 rounded-xl font-black bg-indigo-600 text-white shadow-md hover:bg-indigo-700 transition-colors flex justify-center items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                            {isCompressingImage ? (
+                                <>
+                                    <Loader2 size={20} className="animate-spin" /> جاري رفع الصورة...
+                                </>
+                            ) : (
+                                <>
+                                    <Save size={20} /> حفظ المخدوم
+                                </>
+                            )}
                         </button>
                     </div>
                 </form>

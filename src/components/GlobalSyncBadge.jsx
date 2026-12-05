@@ -1,134 +1,121 @@
-import React, { useState, useEffect } from 'react';
-import { syncDataWithCloud } from '../db/sync';
+import React, { useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { CheckCircle2, AlertTriangle, WifiOff, RefreshCw } from 'lucide-react';
+import useSyncStatus from '../hooks/useSyncStatus';
+
+const HIDDEN_ROUTES = new Set([
+    '/login',
+    '/signup',
+    '/privacy-policy',
+    '/pdf-viewer',
+    '/parent-login',
+    '/parent-dashboard'
+]);
 
 export default function GlobalSyncBadge() {
-    const [isOnline, setIsOnline] = useState(navigator.onLine);
-    const [syncState, setSyncState] = useState({
-        status: 'idle', // 'idle' | 'syncing' | 'success' | 'error'
-        lastSyncedAt: null,
-    });
+    const location = useLocation();
+    const [hasAuth, setHasAuth] = useState(() => Boolean(String(localStorage.getItem('currentSyncKey') || '').trim()));
+    const {
+        isUpToDate,
+        label,
+        tone,
+        reason,
+        isOnline,
+        isSyncing,
+        triggerInstantSync
+    } = useSyncStatus();
 
     useEffect(() => {
-        const handleOnline = () => setIsOnline(true);
-        const handleOffline = () => setIsOnline(false);
-        window.addEventListener('online', handleOnline);
-        window.addEventListener('offline', handleOffline);
-        return () => {
-            window.removeEventListener('online', handleOnline);
-            window.removeEventListener('offline', handleOffline);
-        };
-    }, []);
-
-    useEffect(() => {
-        const handleSyncEvent = (e) => {
-            const detail = e.detail;
-            setSyncState(prev => {
-                const newState = { ...prev, status: detail.status };
-                if (detail.time) {
-                    newState.lastSyncedAt = detail.time;
-                }
-                return newState;
-            });
-
-            if (detail.status === 'success' || detail.status === 'error') {
-                setTimeout(() => {
-                    setSyncState(prev => ({ ...prev, status: 'idle' }));
-                }, 3000);
-            }
+        const refreshAuth = () => {
+            setHasAuth(Boolean(String(localStorage.getItem('currentSyncKey') || '').trim()));
         };
 
-        window.addEventListener('global-sync-status', handleSyncEvent);
-        
+        refreshAuth();
+        window.addEventListener('auth-changed', refreshAuth);
+        window.addEventListener('storage', refreshAuth);
+
         const handleManualTrigger = () => {
-            syncDataWithCloud();
+            triggerInstantSync();
         };
         window.addEventListener('trigger-manual-sync', handleManualTrigger);
 
         return () => {
-            window.removeEventListener('global-sync-status', handleSyncEvent);
+            window.removeEventListener('auth-changed', refreshAuth);
+            window.removeEventListener('storage', refreshAuth);
             window.removeEventListener('trigger-manual-sync', handleManualTrigger);
         };
-    }, []);
+    }, [location.pathname, triggerInstantSync]);
 
-    // If offline
-    if (!isOnline) {
+    if (!hasAuth || HIDDEN_ROUTES.has(location.pathname)) {
+        return null;
+    }
+
+    if (isUpToDate) {
         return (
-            <div 
-                className="fixed bottom-3 left-3 sm:top-4 sm:bottom-auto sm:left-4 z-[9999] flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/75 backdrop-blur-md border border-slate-700/50 shadow-lg select-none transition-all duration-300 pointer-events-auto"
+            <div
+                className="sticky top-0 z-[80] w-full bg-[#FAF7F0]/85 backdrop-blur-md border-b border-[#C8942E]/20 px-3 py-1.5 flex items-center justify-center print:hidden no-print"
                 dir="rtl"
+                role="status"
+                aria-live="polite"
             >
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="relative inline-flex rounded-full h-full w-full bg-red-500"></span>
-                </span>
-                <span className="hidden sm:inline text-[10px] sm:text-xs font-black text-slate-200">أوفلاين</span>
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50/90 border border-emerald-200/80 shadow-xs text-emerald-800 select-none">
+                    <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                    </span>
+                    <CheckCircle2 size={13} className="text-emerald-600 shrink-0" />
+                    <span className="text-[11px] sm:text-xs font-black leading-none">
+                        {label}
+                    </span>
+                </div>
             </div>
         );
     }
 
-    // If idle
-    if (syncState.status === 'idle') {
-        return (
-            <div 
-                className="fixed bottom-3 left-3 sm:top-4 sm:bottom-auto sm:left-4 z-[9999] flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/80 backdrop-blur-md border border-[#DFC48F] shadow-sm cursor-pointer select-none transition-all duration-300 opacity-70 hover:opacity-100 pointer-events-auto hover:scale-105"
-                onClick={() => window.dispatchEvent(new CustomEvent('trigger-manual-sync'))}
-                title="اضغط للمزامنة الآن"
-                dir="rtl"
-            >
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="relative inline-flex rounded-full h-full w-full bg-emerald-500"></span>
-                </span>
-                <span className="hidden sm:inline text-[10px] sm:text-xs font-black text-slate-500">متصل</span>
-            </div>
-        );
-    }
+    const isCritical = tone === 'offline' || tone === 'error';
+    const stripBg = isCritical
+        ? 'bg-rose-50/95 border-rose-200'
+        : 'bg-amber-50/95 border-amber-200';
+    const pillTone = isCritical
+        ? 'bg-white/90 border-rose-300 text-rose-800'
+        : 'bg-white/90 border-amber-300 text-amber-900';
+    const iconColor = isCritical ? 'text-rose-600' : 'text-amber-600';
+    const btnTone = isCritical
+        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+        : 'bg-[#1B2A59] hover:bg-[#142047] text-[#F7E8C1]';
 
-    // If syncing
-    if (syncState.status === 'syncing') {
-        return (
-            <div 
-                className="fixed bottom-3 left-3 sm:top-4 sm:bottom-auto sm:left-4 z-[9999] flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/90 backdrop-blur-md border border-amber-200 shadow-[0_0_15px_rgba(251,191,36,0.2)] select-none transition-all duration-300 pointer-events-auto"
-                dir="rtl"
-            >
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-full w-full bg-amber-500 shadow-[0_0_10px_rgba(251,191,36,0.8)]"></span>
-                </span>
-                <span className="hidden sm:inline text-[10px] sm:text-xs font-black text-amber-600">جاري المزامنة...</span>
-            </div>
-        );
-    }
+    const StatusIcon = !isOnline ? WifiOff : AlertTriangle;
 
-    // If success
-    if (syncState.status === 'success') {
-        return (
-            <div 
-                className="fixed bottom-3 left-3 sm:top-4 sm:bottom-auto sm:left-4 z-[9999] flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/90 backdrop-blur-md border border-emerald-200 shadow-[0_0_15px_rgba(16,185,129,0.2)] select-none transition-all duration-300 pointer-events-auto"
-                dir="rtl"
-            >
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="relative inline-flex rounded-full h-full w-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]"></span>
-                </span>
-                <span className="hidden sm:inline text-[10px] sm:text-xs font-black text-emerald-600">تم التحديث</span>
-            </div>
-        );
-    }
+    return (
+        <div
+            className={`sticky top-0 z-[80] w-full ${stripBg} backdrop-blur-md border-b px-2.5 sm:px-4 py-1.5 flex items-center justify-center print:hidden no-print`}
+            dir="rtl"
+            role="status"
+            aria-live="polite"
+        >
+            <div className={`inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-3 py-1 rounded-2xl sm:rounded-full border shadow-xs max-w-full ${pillTone}`}>
+                <div className="inline-flex items-center gap-1.5 min-w-0">
+                    <StatusIcon size={14} className={`${iconColor} shrink-0`} />
+                    <span className="text-[11px] sm:text-xs font-black leading-tight">
+                        {label}
+                    </span>
+                    {reason && (
+                        <span className="text-[10px] sm:text-[11px] font-bold opacity-85 leading-tight">
+                            • {reason}
+                        </span>
+                    )}
+                </div>
 
-    // If error
-    if (syncState.status === 'error') {
-        return (
-            <div 
-                className="fixed bottom-3 left-3 sm:top-4 sm:bottom-auto sm:left-4 z-[9999] flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/90 backdrop-blur-md border border-rose-200 shadow-[0_0_15px_rgba(244,63,94,0.2)] cursor-pointer select-none transition-all duration-300 hover:scale-105 pointer-events-auto"
-                title="تعذر المزامنة - اضغط لإعادة المحاولة"
-                onClick={() => window.dispatchEvent(new CustomEvent('trigger-manual-sync'))}
-                dir="rtl"
-            >
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="relative inline-flex rounded-full h-full w-full bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.6)]"></span>
-                </span>
-                <span className="hidden sm:inline text-[10px] sm:text-xs font-black text-rose-600">خطأ مزامنة</span>
+                <button
+                    type="button"
+                    onClick={() => triggerInstantSync()}
+                    disabled={isSyncing || !isOnline}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-black transition-all shadow-xs shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${btnTone}`}
+                >
+                    <RefreshCw size={11} className={isSyncing ? 'animate-spin' : ''} />
+                    <span>تحديث الآن</span>
+                </button>
             </div>
-        );
-    }
-
-    return null;
+        </div>
+    );
 }

@@ -13,6 +13,7 @@ import {
     User,
     X
 } from 'lucide-react';
+import { beginActiveUpload, endActiveUpload } from '../db/syncState';
 
 function isTouchOrMobileDevice() {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
@@ -36,16 +37,82 @@ export default function ChildPhotoPicker({
     const galleryInputRef = useRef(null);
     const videoRef = useRef(null);
     const streamRef = useRef(null);
+    const retryTimerRef = useRef(null);
 
     const [showChoiceSheet, setShowChoiceSheet] = useState(false);
     const [showWebcamModal, setShowWebcamModal] = useState(false);
     const [webcamError, setWebcamError] = useState('');
     const [facingMode, setFacingMode] = useState('environment');
     const [isStartingCamera, setIsStartingCamera] = useState(false);
-    const [imgError, setImgError] = useState(false);
+    const [imgLoadState, setImgLoadState] = useState(() => ({
+        url: photoUrl,
+        error: false,
+        retryCount: 0,
+        cacheBustToken: 0
+    }));
+
+    const isSamePhotoState = imgLoadState.url === photoUrl;
+    const imgError = isSamePhotoState ? imgLoadState.error : false;
+    const retryCount = isSamePhotoState ? imgLoadState.retryCount : 0;
+    const cacheBustToken = isSamePhotoState ? imgLoadState.cacheBustToken : 0;
+
+    const isHttpPhoto = typeof photoUrl === 'string' && /^https?:\/\//i.test(photoUrl.trim());
+    const displayPhotoUrl = (() => {
+        if (!photoUrl) return '';
+        if (!isHttpPhoto || cacheBustToken === 0) return photoUrl;
+        const cleanUrl = photoUrl.trim();
+        const separator = cleanUrl.includes('?') ? '&' : '?';
+        return `${cleanUrl}${separator}_retry=${cacheBustToken}`;
+    })();
 
     useEffect(() => {
-        setImgError(false);
+        if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+        }
+        return () => {
+            if (retryTimerRef.current) {
+                clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = null;
+            }
+        };
+    }, [photoUrl]);
+
+    const handleImgError = useCallback(() => {
+        if (isHttpPhoto && retryCount < 1) {
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+                retryTimerRef.current = null;
+                setImgLoadState((prev) => ({
+                    url: photoUrl,
+                    error: false,
+                    retryCount: prev.url === photoUrl ? prev.retryCount + 1 : 1,
+                    cacheBustToken: Date.now()
+                }));
+            }, 1500);
+            return;
+        }
+        setImgLoadState((prev) => ({
+            url: photoUrl,
+            error: true,
+            retryCount: prev.url === photoUrl ? prev.retryCount : 0,
+            cacheBustToken: prev.url === photoUrl ? prev.cacheBustToken : 0
+        }));
+    }, [isHttpPhoto, photoUrl, retryCount]);
+
+    const handleManualRetry = useCallback((e) => {
+        if (e) e.stopPropagation();
+        if (!photoUrl) return;
+        if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+        }
+        setImgLoadState({
+            url: photoUrl,
+            error: false,
+            retryCount: 0,
+            cacheBustToken: Date.now()
+        });
     }, [photoUrl]);
 
     const stopWebcamStream = useCallback(() => {
@@ -129,13 +196,18 @@ export default function ChildPhotoPicker({
         setIsStartingCamera(false);
     }, [stopWebcamStream]);
 
-    const handleFileInputChange = (e) => {
+    const handleFileInputChange = async (e) => {
         const file = e.target.files?.[0];
         // Reset input value so selecting or retaking back-to-back always triggers onChange
         e.target.value = '';
         setShowChoiceSheet(false);
         if (file && typeof onFileSelected === 'function') {
-            onFileSelected(file);
+            beginActiveUpload();
+            try {
+                await onFileSelected(file);
+            } finally {
+                endActiveUpload();
+            }
         }
     };
 
@@ -177,14 +249,19 @@ export default function ChildPhotoPicker({
         if (!ctx) return;
 
         ctx.drawImage(video, sx, sy, size, size, 0, 0, outDim, outDim);
+        beginActiveUpload();
         canvas.toBlob(
-            (blob) => {
-                closeWebcamModal();
-                if (!blob || typeof onFileSelected !== 'function') return;
-                const capturedFile = new File([blob], `student-photo-${Date.now()}.jpg`, {
-                    type: 'image/jpeg'
-                });
-                onFileSelected(capturedFile);
+            async (blob) => {
+                try {
+                    closeWebcamModal();
+                    if (!blob || typeof onFileSelected !== 'function') return;
+                    const capturedFile = new File([blob], `student-photo-${Date.now()}.jpg`, {
+                        type: 'image/jpeg'
+                    });
+                    await onFileSelected(capturedFile);
+                } finally {
+                    endActiveUpload();
+                }
             },
             'image/jpeg',
             0.9
@@ -376,6 +453,20 @@ export default function ChildPhotoPicker({
                                   <ImagePlus size={17} className="text-[#9A6E1C]" />
                                   <span>اختيار من المعرض</span>
                               </button>
+                              {photoUrl && imgError && (
+                                  <button
+                                      type="button"
+                                      disabled={isUploading}
+                                      onClick={() => {
+                                          setShowChoiceSheet(false);
+                                          handleManualRetry();
+                                      }}
+                                      className="w-full py-2.5 px-4 rounded-2xl bg-amber-50 hover:bg-amber-100 text-[#1B2A59] border border-amber-300 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                                  >
+                                      <RefreshCw size={14} />
+                                      <span>إعادة تحميل الصورة</span>
+                                  </button>
+                              )}
                               {photoUrl && typeof onClear === 'function' && (
                                   <button
                                       type="button"
@@ -415,13 +506,13 @@ export default function ChildPhotoPicker({
                         >
                             {isUploading ? (
                                 <Loader2 className="animate-spin text-[#1B2A59]" size={24} />
-                            ) : photoUrl && !imgError ? (
+                            ) : displayPhotoUrl && !imgError ? (
                                 <img
-                                    key={photoUrl || 'placeholder'}
-                                    src={photoUrl}
+                                    key={`${photoUrl || 'placeholder'}-${cacheBustToken}`}
+                                    src={displayPhotoUrl}
                                     className="w-full h-full object-cover"
                                     alt={altText}
-                                    onError={() => setImgError(true)}
+                                    onError={handleImgError}
                                 />
                             ) : (
                                 <User size={34} />
@@ -431,6 +522,17 @@ export default function ChildPhotoPicker({
                             <Camera size={14} />
                         </span>
                     </button>
+                    {photoUrl && imgError && !isUploading && (
+                        <button
+                            type="button"
+                            onClick={handleManualRetry}
+                            title="إعادة تحميل الصورة"
+                            aria-label="إعادة تحميل الصورة"
+                            className="absolute -top-1 -left-1 bg-amber-500 hover:bg-amber-600 text-white p-1.5 rounded-full shadow-md border-2 border-white cursor-pointer"
+                        >
+                            <RefreshCw size={12} />
+                        </button>
+                    )}
                 </div>
                 {choiceSheetPortal}
                 {webcamModalPortal}
@@ -455,12 +557,12 @@ export default function ChildPhotoPicker({
                             <Loader2 className="animate-spin mb-1" size={26} />
                             <span className="text-[10px] font-black">جاري الرفع</span>
                         </div>
-                    ) : photoUrl && !imgError ? (
+                    ) : displayPhotoUrl && !imgError ? (
                         <img
-                            key={photoUrl || 'placeholder'}
-                            src={photoUrl}
+                            key={`${photoUrl || 'placeholder'}-${cacheBustToken}`}
+                            src={displayPhotoUrl}
                             alt={altText}
-                            onError={() => setImgError(true)}
+                            onError={handleImgError}
                             className="w-full h-full object-cover"
                         />
                     ) : (
@@ -471,6 +573,17 @@ export default function ChildPhotoPicker({
                     <Camera size={16} />
                 </span>
             </button>
+
+            {photoUrl && imgError && !isUploading && (
+                <button
+                    type="button"
+                    onClick={handleManualRetry}
+                    className="text-[11px] font-black text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 px-3 py-1.5 rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                    <RefreshCw size={12} />
+                    <span>تعذر تحميل الصورة — اضغط لإعادة المحاولة</span>
+                </button>
+            )}
 
             <p className="text-xs font-black text-[#5E5242] text-center leading-relaxed">
                 صورة المخدوم — اختر من المعرض أو التقط صورة مباشرة

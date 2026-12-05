@@ -19,16 +19,30 @@ import {
     CheckCircle2,
     XCircle,
     Circle,
-    User
+    User,
+    FileSpreadsheet
 } from 'lucide-react';
 import useAutoSync from '../hooks/useAutoSync';
 import BottomNav from '../components/BottomNav';
+import EndOfDayAttendanceReport from '../components/EndOfDayAttendanceReport';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { getAllConfiguredOsras } from '../utils/nameUtils';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import {
+    formatLocalDate,
+    addDaysLocal,
+    getServiceWeekRange,
+    getServiceWeekFriday,
+    isThursday,
+    isFriday
+} from '../utils/serviceWeekUtils';
 
-const getLocalDateString = (d = new Date()) => {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const isRecordPresent = (rec) => {
+    if (!rec || rec.isDeleted || rec.deleted) return false;
+    const st = String(rec.status || 'present').trim().toLowerCase();
+    if (st === 'absent' || st === 'excused' || st === 'unmarked') return false;
+    if (rec.present === false || rec.attended === false) return false;
+    return true;
 };
 
 const SESSION_OPTIONS = [
@@ -47,12 +61,13 @@ export default function Attendance() {
     const [searchQuery, setSearchQuery] = useState(sessionStorage.getItem('attendance_search') || '');
     const [selectedSessionId, setSelectedSessionId] = useState(sessionStorage.getItem('attendance_session_id') || 'service');
     const [modalState, setModalState] = useState({ isOpen: false, type: null });
+    const [isEodReportOpen, setIsEodReportOpen] = useState(false);
 
     useEffect(() => sessionStorage.setItem('attendance_filter', activeFilter), [activeFilter]);
     useEffect(() => sessionStorage.setItem('attendance_search', searchQuery), [searchQuery]);
     useEffect(() => sessionStorage.setItem('attendance_session_id', selectedSessionId), [selectedSessionId]);
 
-    const todayLocal = useMemo(() => getLocalDateString(new Date()), []);
+    const todayLocal = useMemo(() => formatLocalDate(new Date()), []);
 
     const [selectedDate, setSelectedDate] = useState(() => {
         if (passedDate) return passedDate;
@@ -61,6 +76,8 @@ export default function Attendance() {
     });
 
     useEffect(() => sessionStorage.setItem('attendance_date', selectedDate), [selectedDate]);
+
+    const weekRange = useMemo(() => getServiceWeekRange(selectedDate), [selectedDate]);
 
     const activeSession = useMemo(
         () => SESSION_OPTIONS.find(s => s.id === selectedSessionId) || SESSION_OPTIONS[0],
@@ -74,25 +91,35 @@ export default function Attendance() {
     };
 
     const handlePreviousWeek = () => {
-        const d = new Date(`${selectedDate}T12:00:00`);
-        if (!isNaN(d.getTime())) {
-            d.setDate(d.getDate() - 7);
-            setSelectedDate(getLocalDateString(d));
-        }
+        const prev = addDaysLocal(selectedDate, -7);
+        if (prev) setSelectedDate(prev);
     };
 
     // Class scoping (supports single servant, stage admin, and master)
-    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
+    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
     const currentServant = useMemo(() => {
         try { return JSON.parse(localStorage.getItem('currentServant') || '{}'); } catch { return {}; }
     }, []);
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
     const isStageAdmin = currentSyncKey === 'STAGE_ADMIN' || currentServant.role === 'أمين مرحلة';
-    const allowedClasses = Array.isArray(currentServant.allowedClasses) ? currentServant.allowedClasses : [];
+    const allowedClasses = useMemo(
+        () => (Array.isArray(currentServant.allowedClasses) ? currentServant.allowedClasses : []),
+        [currentServant]
+    );
 
-    const allConfiguredOsras = useMemo(() => getAllConfiguredOsras(), []);
+    const [allConfiguredOsras, setAllConfiguredOsras] = useState(() => getAllConfiguredOsras());
+    useEffect(() => {
+        const refreshSettings = () => setAllConfiguredOsras(getAllConfiguredOsras());
+        window.addEventListener('appSettings-updated', refreshSettings);
+        window.addEventListener('storage', refreshSettings);
+        return () => {
+            window.removeEventListener('appSettings-updated', refreshSettings);
+            window.removeEventListener('storage', refreshSettings);
+        };
+    }, []);
+
     const [selectedClassKey, setSelectedClassKey] = useState(() => {
-        const saved = sessionStorage.getItem('attendance_class_key');
+        const saved = String(sessionStorage.getItem('attendance_class_key') || '').trim();
         if (saved) return saved;
         if (isStageAdmin && allowedClasses.length > 0) return allowedClasses[0];
         if (isMaster && allConfiguredOsras.length > 0) return allConfiguredOsras[0].syncKey;
@@ -103,58 +130,98 @@ export default function Attendance() {
         if (selectedClassKey) sessionStorage.setItem('attendance_class_key', selectedClassKey);
     }, [selectedClassKey]);
 
+    const effectiveClassKey = useMemo(() => {
+        if (isMaster) return selectedClassKey || (allConfiguredOsras[0]?.syncKey || '');
+        if (isStageAdmin) {
+            return selectedClassKey && allowedClasses.includes(selectedClassKey)
+                ? selectedClassKey
+                : (allowedClasses[0] || '');
+        }
+        return currentSyncKey;
+    }, [isMaster, isStageAdmin, selectedClassKey, allowedClasses, allConfiguredOsras, currentSyncKey]);
+
+    // Load attendance across the active Service Week range (Thursday .. Wednesday)
+    // so Thursday evening Tasbeha maps seamlessly onto Friday without mutating record.date.
     const attendanceRecords = useLiveQuery(
-        () => db.attendance.where('date').equals(selectedDate).toArray(),
-        [selectedDate]
+        () => db.attendance
+            .where('date')
+            .between(weekRange.startDate, weekRange.endDate, true, true)
+            .toArray(),
+        [weekRange.startDate, weekRange.endDate]
     ) || [];
 
-    const children = useLiveQuery(async () => {
+    const classChildren = useLiveQuery(async () => {
         let kids = [];
-        let active = [];
         if (isMaster) {
-            kids = selectedClassKey && selectedClassKey !== 'ALL_CHURCH'
-                ? await db.children.where('syncKey').equals(selectedClassKey).toArray()
+            kids = effectiveClassKey && effectiveClassKey !== 'ALL_CHURCH'
+                ? await db.children.where('syncKey').equals(effectiveClassKey).toArray()
                 : await db.children.toArray();
-            active = getActiveValidChildren(kids, allConfiguredOsras, {
-                syncKey: selectedClassKey && selectedClassKey !== 'ALL_CHURCH' ? selectedClassKey : ''
+            return getActiveValidChildren(kids, allConfiguredOsras, {
+                syncKey: effectiveClassKey && effectiveClassKey !== 'ALL_CHURCH' ? effectiveClassKey : ''
             });
         } else if (isStageAdmin) {
-            const targetKey = selectedClassKey && allowedClasses.includes(selectedClassKey)
-                ? selectedClassKey
-                : allowedClasses[0];
-            kids = targetKey ? await db.children.where('syncKey').equals(targetKey).toArray() : [];
-            active = getActiveValidChildren(kids, allConfiguredOsras, { syncKey: targetKey || '' });
+            kids = effectiveClassKey ? await db.children.where('syncKey').equals(effectiveClassKey).toArray() : [];
+            return getActiveValidChildren(kids, allConfiguredOsras, { syncKey: effectiveClassKey || '' });
         } else if (currentSyncKey) {
             kids = await db.children.where('syncKey').equals(currentSyncKey).toArray();
-            active = getActiveValidChildren(kids, allConfiguredOsras, { syncKey: currentSyncKey });
+            return getActiveValidChildren(kids, allConfiguredOsras, { syncKey: currentSyncKey });
         }
-        if (searchQuery.trim()) {
-            const q = searchQuery.trim().toLowerCase();
-            return active.filter(c => String(c.name || '').toLowerCase().includes(q));
-        }
-        return active;
-    }, [searchQuery, currentSyncKey, isMaster, isStageAdmin, selectedClassKey, allowedClasses.join(','), allConfiguredOsras]);
+        return [];
+    }, [currentSyncKey, isMaster, isStageAdmin, effectiveClassKey, allowedClasses.join(','), allConfiguredOsras]) || [];
 
     const filteredChildren = useMemo(() => {
-        return (children || []).filter((c) => {
+        const q = searchQuery.trim().toLowerCase();
+        return classChildren.filter((c) => {
             if (activeFilter === 'boys' && c.gender === 'بنت') return false;
             if (activeFilter === 'girls' && c.gender !== 'بنت') return false;
+            if (q && !String(c.name || '').toLowerCase().includes(q)) return false;
             return true;
         });
-    }, [children, activeFilter]);
+    }, [classChildren, activeFilter, searchQuery]);
 
-    // Resolve strict neutral 3-state status ('unmarked' | 'present' | 'absent') for (childId, sessionId)
-    const getSessionStatus = (childId, sessionId = activeSession.id) => {
+    // Resolve matched record and 3-state status ('unmarked' | 'present' | 'absent') for (childId, sessionId)
+    const getSessionMeta = (childId, sessionId = activeSession.id) => {
         const cid = String(childId);
-        const rec = attendanceRecords.find(
+        const activeChildRecs = attendanceRecords.filter(
             a => !a.isDeleted && !a.deleted && String(a.childId) === cid && String(a.sessionId || a.sessionKey || a.type) === sessionId
         );
-        if (!rec) return 'unmarked';
-        const st = String(rec.status || 'present').toLowerCase();
-        if (st === 'absent' || rec.present === false || rec.attended === false) return 'absent';
-        if (st === 'excused') return 'absent';
-        if (st === 'unmarked') return 'unmarked';
-        return 'present';
+
+        let rec = null;
+        if (sessionId === 'tasbeha' && isFriday(selectedDate)) {
+            const tasCandidates = activeChildRecs
+                .filter(a => a.date === selectedDate || a.date === weekRange.thursdayDate)
+                .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+            rec = tasCandidates.find(a => a.date === selectedDate && isRecordPresent(a))
+                || tasCandidates.find(a => a.date === weekRange.thursdayDate && isRecordPresent(a))
+                || tasCandidates.find(a => a.date === selectedDate)
+                || tasCandidates[0]
+                || null;
+        } else {
+            const dayCandidates = activeChildRecs
+                .filter(a => a.date === selectedDate)
+                .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+            rec = dayCandidates[0] || null;
+        }
+
+        if (!rec) {
+            return { status: 'unmarked', record: null, isThursdayCarryover: false };
+        }
+        const st = String(rec.status || 'present').trim().toLowerCase();
+        if (st === 'absent' || st === 'excused' || rec.present === false || rec.attended === false) {
+            return { status: 'absent', record: rec, isThursdayCarryover: false };
+        }
+        if (st === 'unmarked') {
+            return { status: 'unmarked', record: rec, isThursdayCarryover: false };
+        }
+        return {
+            status: 'present',
+            record: rec,
+            isThursdayCarryover: sessionId === 'tasbeha' && isThursday(rec.date)
+        };
+    };
+
+    const getSessionStatus = (childId, sessionId = activeSession.id) => {
+        return getSessionMeta(childId, sessionId).status;
     };
 
     const sessionCounts = useMemo(() => {
@@ -221,10 +288,32 @@ export default function Attendance() {
                 return;
             }
 
-            const records = await db.attendance.where('date').equals(selectedDate).toArray();
-            const activeRecordsForChild = records.filter(a => String(a.childId) === String(child.id) && !a.isDeleted && !a.deleted);
-            const currentRecord = activeRecordsForChild.find(r => String(r.sessionId || r.sessionKey || r.type) === sessionObj.id);
-            const currentStatus = currentRecord ? (currentRecord.status || 'present') : 'unmarked';
+            const serviceWeekId = getServiceWeekFriday(selectedDate);
+            const activeWeekRange = getServiceWeekRange(selectedDate);
+
+            // Fetch all records in the active Service Week (Thu..Wed) for week-aware streak & Thursday Tasbeha mapping
+            const weekRecords = await db.attendance
+                .where('date')
+                .between(activeWeekRange.startDate, activeWeekRange.endDate, true, true)
+                .toArray();
+            const activeWeekRecordsForChild = weekRecords.filter(
+                a => String(a.childId) === String(child.id) && !a.isDeleted && !a.deleted && a.type !== 'visitation' && a.sessionId !== 'visitation'
+            );
+
+            let currentRecord = activeWeekRecordsForChild.find(
+                r => r.date === selectedDate && String(r.sessionId || r.sessionKey || r.type) === sessionObj.id
+            );
+
+            // When viewing Friday, toggling Tasbeha matches Thursday evening Tasbeha carryover record cleanly
+            if (!currentRecord && sessionObj.id === 'tasbeha' && isFriday(selectedDate)) {
+                currentRecord = activeWeekRecordsForChild.find(
+                    r => r.date === activeWeekRange.thursdayDate && String(r.sessionId || r.sessionKey || r.type) === 'tasbeha'
+                );
+            }
+
+            const currentStatus = currentRecord
+                ? (isRecordPresent(currentRecord) ? 'present' : (String(currentRecord.status || 'unmarked').trim().toLowerCase()))
+                : 'unmarked';
 
             const updates = { isDirty: true, updatedAt: now };
             const field = sessionObj.type === 'liturgy'
@@ -233,34 +322,51 @@ export default function Attendance() {
                     ? 'last_tasbeha'
                     : 'last_service';
 
+            const otherWeekPresents = activeWeekRecordsForChild.filter(
+                r => (!currentRecord || r.id !== currentRecord.id) && isRecordPresent(r)
+            );
+
             if (currentRecord) {
                 if (nextStatus === 'unmarked' || currentStatus === nextStatus) {
-                    // Toggle back to neutral 'unmarked' state
+                    // Toggle back to neutral 'unmarked' state (never mutates historical date)
                     await db.attendance.update(currentRecord.id, { isDeleted: true, isDirty: true, updatedAt: now });
                     if (currentStatus === 'present') {
-                        if (child[field] === selectedDate) updates[field] = null;
-                        const otherPresents = activeRecordsForChild.filter(r => r.id !== currentRecord.id && (!r.status || r.status === 'present'));
-                        if (otherPresents.length === 0) updates.streak = Math.max((child.streak || 0) - 1, 0);
+                        const matchedDate = currentRecord.date || selectedDate;
+                        if (child[field] === matchedDate || child[field] === selectedDate) {
+                            const fallbackSameType = otherWeekPresents.find(r => r.type === sessionObj.type);
+                            updates[field] = fallbackSameType ? fallbackSameType.date : null;
+                        }
+                        if (otherWeekPresents.length === 0) updates.streak = Math.max((child.streak || 0) - 1, 0);
                     }
                 } else {
+                    const recordDate = currentRecord.date || selectedDate;
                     await db.attendance.update(currentRecord.id, {
                         status: nextStatus,
                         sessionId: sessionObj.id,
                         sessionKey: sessionObj.id,
                         sessionLabel: sessionObj.label,
                         syncKey: syncKeyToUse,
+                        serviceWeekId: currentRecord.serviceWeekId || getServiceWeekFriday(recordDate),
                         isDirty: true,
                         updatedAt: now
                     });
                     if (nextStatus === 'present') {
-                        if (!child[field] || selectedDate >= child[field]) updates[field] = selectedDate;
-                    } else if (currentStatus === 'present' && child[field] === selectedDate) {
-                        updates[field] = null;
+                        if (!child[field] || recordDate >= child[field]) updates[field] = recordDate;
+                        if (currentStatus !== 'present' && otherWeekPresents.length === 0) {
+                            updates.streak = (child.streak || 0) + 1;
+                        }
+                    } else if (currentStatus === 'present') {
+                        if (child[field] === recordDate || child[field] === selectedDate) {
+                            const fallbackSameType = otherWeekPresents.find(r => r.type === sessionObj.type);
+                            updates[field] = fallbackSameType ? fallbackSameType.date : null;
+                        }
+                        if (otherWeekPresents.length === 0) updates.streak = Math.max((child.streak || 0) - 1, 0);
                     }
                 }
             } else if (nextStatus !== 'unmarked') {
                 await db.attendance.add({
                     date: selectedDate,
+                    serviceWeekId,
                     childId: child.id,
                     type: sessionObj.type,
                     sessionId: sessionObj.id,
@@ -274,8 +380,7 @@ export default function Attendance() {
                 });
                 if (nextStatus === 'present') {
                     if (!child[field] || selectedDate >= child[field]) updates[field] = selectedDate;
-                    const priorPresents = activeRecordsForChild.filter(r => !r.status || r.status === 'present');
-                    if (priorPresents.length === 0) updates.streak = (child.streak || 0) + 1;
+                    if (otherWeekPresents.length === 0) updates.streak = (child.streak || 0) + 1;
                 }
             }
 
@@ -463,15 +568,31 @@ export default function Attendance() {
                         <h3 className="text-xs sm:text-sm font-black text-slate-800 flex items-center gap-1.5">
                             <History size={16} className="text-indigo-600" /> تقارير يوم ({selectedDate})
                         </h3>
-                        {sessionCounts.unmarked > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                             <button
-                                onClick={handleMarkRemainingAbsent}
-                                className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-black flex items-center gap-1 transition-all"
+                                type="button"
+                                onClick={() => setIsEodReportOpen(true)}
+                                className="px-3 py-1.5 rounded-xl bg-[#1B2A59] hover:bg-[#253875] text-amber-100 border border-[#C8942E]/40 text-[11px] font-black flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
                             >
-                                <UserMinus size={14} /> تحديد الباقي كغائب ({sessionCounts.unmarked})
+                                <FileSpreadsheet size={14} className="text-amber-300" />
+                                <span>تقرير نهاية اليوم الشامل (الحاضرون والغائبون)</span>
                             </button>
-                        )}
+                            {sessionCounts.unmarked > 0 && (
+                                <button
+                                    onClick={handleMarkRemainingAbsent}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-black flex items-center gap-1 transition-all"
+                                >
+                                    <UserMinus size={14} /> تحديد الباقي كغائب ({sessionCounts.unmarked})
+                                </button>
+                            )}
+                        </div>
                     </div>
+                    {isThursday(selectedDate) && activeSession.id === 'tasbeha' && (
+                        <div className="px-3 py-2 rounded-2xl bg-purple-50 border border-purple-200 text-purple-900 text-[11px] font-black flex items-center gap-1.5">
+                            <Calendar size={14} className="text-purple-700 shrink-0" />
+                            <span>تسبحة الخميس — تُحتسب تلقائياً ضمن أسبوع جمعة {weekRange.fridayDate}</span>
+                        </div>
+                    )}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <button onClick={() => setModalState({ isOpen: true, type: 'absent' })} className="bg-rose-700 text-white py-2.5 rounded-xl text-[11px] font-black flex items-center justify-center gap-1">
                             <UserMinus size={14} /> الغائبون ({sessionCounts.absent})
@@ -491,9 +612,11 @@ export default function Attendance() {
                 {/* Neutral 3-State Student Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                     {filteredChildren.map(child => {
-                        const status = getSessionStatus(child.id, activeSession.id);
+                        const activeMeta = getSessionMeta(child.id, activeSession.id);
+                        const status = activeMeta.status;
                         const litPresent = getSessionStatus(child.id, 'liturgy') === 'present';
-                        const tasPresent = getSessionStatus(child.id, 'tasbeha') === 'present';
+                        const tasMeta = getSessionMeta(child.id, 'tasbeha');
+                        const tasPresent = tasMeta.status === 'present';
 
                         return (
                             <div key={child.id} className="bg-white rounded-3xl p-4 shadow-xs border border-slate-200 flex flex-col gap-3">
@@ -508,7 +631,7 @@ export default function Attendance() {
                                         </div>
                                         <div className="min-w-0">
                                             <h3 className="font-black text-slate-800 text-sm truncate">{child.name || 'بدون اسم'}</h3>
-                                            <div className="flex items-center gap-1.5 mt-1">
+                                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                                 <span className={`text-[10px] px-2 py-0.5 rounded-full font-black ${
                                                     status === 'present'
                                                         ? 'bg-emerald-100 text-emerald-800'
@@ -518,6 +641,11 @@ export default function Attendance() {
                                                 }`}>
                                                     {status === 'present' ? 'حاضر' : status === 'absent' ? 'غائب' : 'لم يُسجل بعد'}
                                                 </span>
+                                                {activeMeta.isThursdayCarryover && (
+                                                    <span className="text-[10px] px-2 py-0.5 rounded-full font-black bg-purple-100 text-purple-800 border border-purple-200">
+                                                        (الخميس)
+                                                    </span>
+                                                )}
                                                 <span className="text-[10px] font-bold text-slate-400">مواظبة: {child.streak || 0}</span>
                                             </div>
                                         </div>
@@ -575,7 +703,8 @@ export default function Attendance() {
                                                 tasPresent ? 'bg-purple-600 text-white' : 'bg-slate-50 text-slate-500 hover:bg-slate-100'
                                             }`}
                                         >
-                                            <Music size={13} /> التسبحة
+                                            <Music size={13} />
+                                            <span>التسبحة{tasMeta.isThursdayCarryover ? ' (الخميس)' : ''}</span>
                                         </button>
                                     </div>
                                 )}
@@ -585,10 +714,13 @@ export default function Attendance() {
                 </div>
 
                 <button
-                    onClick={() => setModalState({ isOpen: true, type: 'absent' })}
-                    className="w-full mt-8 py-4 rounded-full bg-slate-800 text-white font-black flex items-center justify-center gap-2 shadow-lg hover:bg-slate-900 active:scale-95 transition-all"
+                    type="button"
+                    onClick={() => setIsEodReportOpen(true)}
+                    className="w-full mt-8 py-4 rounded-full text-amber-100 font-black flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all border border-amber-400/40 cursor-pointer"
+                    style={{ background: 'linear-gradient(135deg, #162447 0%, #1B2A59 72%, #8C621E 100%)' }}
                 >
-                    <CheckCheck size={20} /> مراجعة تقرير غياب اليوم
+                    <CheckCheck size={20} className="text-amber-300" />
+                    <span>تقرير نهاية اليوم الشامل (الحاضرون والغائبون)</span>
                 </button>
             </main>
 
@@ -644,6 +776,19 @@ export default function Attendance() {
                     </div>
                 </div>
             )}
+            <EndOfDayAttendanceReport
+                isOpen={isEodReportOpen}
+                onClose={() => setIsEodReportOpen(false)}
+                selectedDate={selectedDate}
+                onDateChange={setSelectedDate}
+                classOptions={selectableClasses}
+                selectedClassKey={effectiveClassKey}
+                onClassChange={setSelectedClassKey}
+                canSwitchClass={selectableClasses.length > 0}
+                students={classChildren}
+                attendanceRecords={attendanceRecords}
+                servantName={currentServant?.name || ''}
+            />
             <BottomNav />
         </div>
     );

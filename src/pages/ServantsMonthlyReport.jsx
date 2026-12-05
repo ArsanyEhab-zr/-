@@ -4,6 +4,102 @@ import { useNavigate } from 'react-router-dom';
 import { doc, getDoc, collection, getDocs, query, where } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { buildCanonicalServantIndex } from '../utils/servantUtils';
+import { getServiceWeekFriday } from '../utils/serviceWeekUtils';
+
+const getRecordTimestampMs = (rec) => {
+    if (!rec) return 0;
+    const raw = rec.updatedAt;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+        const parsed = Date.parse(raw);
+        if (!Number.isNaN(parsed)) return parsed;
+    }
+    if (raw && typeof raw.toMillis === 'function') {
+        try {
+            return raw.toMillis();
+        } catch {
+            // fallback below
+        }
+    }
+    if (rec.weekDate) {
+        const parsedDate = Date.parse(String(rec.weekDate).slice(0, 10));
+        if (!Number.isNaN(parsedDate)) return parsedDate;
+    }
+    return 0;
+};
+
+const consolidateServantWeeks = (rawRecords = []) => {
+    const byServiceWeek = new Map();
+
+    rawRecords.forEach((rec) => {
+        if (!rec || !rec.weekDate) return;
+        const canonicalWeek = getServiceWeekFriday(rec.weekDate) || String(rec.weekDate).trim().slice(0, 10);
+        if (!canonicalWeek) return;
+        if (!byServiceWeek.has(canonicalWeek)) {
+            byServiceWeek.set(canonicalWeek, []);
+        }
+        byServiceWeek.get(canonicalWeek).push(rec);
+    });
+
+    const consolidated = [];
+    byServiceWeek.forEach((bucket, canonicalWeek) => {
+        const sorted = [...bucket].sort((a, b) => {
+            const diff = getRecordTimestampMs(a) - getRecordTimestampMs(b);
+            if (diff !== 0) return diff;
+            return String(a.weekDate || '').localeCompare(String(b.weekDate || ''));
+        });
+
+        let resolvedAttendance = '';
+        if (sorted.some((r) => r.attendance === 'حضور')) {
+            resolvedAttendance = 'حضور';
+        } else {
+            for (let i = sorted.length - 1; i >= 0; i -= 1) {
+                const status = String(sorted[i].attendance || '').trim();
+                if (status) {
+                    resolvedAttendance = status;
+                    break;
+                }
+            }
+        }
+
+        let confessionDate = '';
+        let activitiesDiocese = '';
+        let tasks = '';
+        const leaderNotesList = [];
+
+        sorted.forEach((r) => {
+            if (r.confessionDate) confessionDate = r.confessionDate;
+            if (r.activitiesDiocese && String(r.activitiesDiocese).trim()) {
+                activitiesDiocese = r.activitiesDiocese;
+            }
+            if (r.tasks && String(r.tasks).trim()) {
+                tasks = r.tasks;
+            }
+            const noteText = String(r.leaderNotes || '').trim();
+            if (noteText && !leaderNotesList.includes(noteText)) {
+                leaderNotesList.push(noteText);
+            }
+        });
+
+        consolidated.push({
+            weekDate: canonicalWeek,
+            attendance: resolvedAttendance,
+            liturgy: sorted.some((r) => Boolean(r.liturgy)),
+            tasbeha: sorted.some((r) => Boolean(r.tasbeha)),
+            preparation: sorted.some((r) => Boolean(r.preparation)),
+            meeting: sorted.some((r) => Boolean(r.meeting)),
+            visitation: sorted.some((r) => Boolean(r.visitation)),
+            activitiesService: sorted.some((r) => Boolean(r.activitiesService)),
+            confessionDate,
+            activitiesDiocese,
+            tasks,
+            leaderNotes: leaderNotesList.join(' - ')
+        });
+    });
+
+    consolidated.sort((a, b) => a.weekDate.localeCompare(b.weekDate));
+    return consolidated;
+};
 
 export default function ServantsMonthlyReport() {
     const navigate = useNavigate();
@@ -126,21 +222,36 @@ export default function ServantsMonthlyReport() {
                     }
                 });
 
-                // 3. Aggregate data
-                const allWeekDates = [...new Set(attendanceSnap.docs.map(d => d.data().weekDate))].sort();
+                // 3. Aggregate data grouped by canonical Service Week Friday (consolidating Thu Tasbeha + Fri Service)
+                const allWeekDates = [
+                    ...new Set(
+                        attendanceSnap.docs
+                            .map((d) => {
+                                const wd = d.data()?.weekDate;
+                                return wd ? getServiceWeekFriday(wd) : '';
+                            })
+                            .filter(Boolean)
+                    )
+                ].sort();
                 const totalWeeks = allWeekDates.length > 0 ? allWeekDates.length : (viewMode === 'monthly' ? 4 : 52);
 
                 const aggregatedData = filteredServants.map((s, idx) => {
                     const sId = s.canonicalId;
-                    const records = attendanceByServant[sId] || [];
-                    records.sort((a, b) => a.weekDate.localeCompare(b.weekDate)); // Sort oldest to newest
+                    const records = consolidateServantWeeks(attendanceByServant[sId] || []);
 
                     let attendanceArr = ['-', '-', '-', '-', '-'];
                     if (viewMode === 'monthly') {
                         records.forEach(r => {
                             const wIdx = allWeekDates.indexOf(r.weekDate);
                             if (wIdx >= 0 && wIdx < 5) {
-                                attendanceArr[wIdx] = r.attendance === 'حضور' ? 'حاضر' : r.attendance === 'غياب' ? 'غائب' : 'اعتذار';
+                                attendanceArr[wIdx] =
+                                    r.attendance === 'حضور'
+                                        ? 'حاضر'
+                                        : r.attendance === 'غياب'
+                                            ? 'غائب'
+                                            : r.attendance === 'اعتذار'
+                                                ? 'اعتذار'
+                                                : 'غير مسجّل';
                             }
                         });
                     }

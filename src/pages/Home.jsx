@@ -6,7 +6,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import SmartAlerts from '../components/SmartAlerts';
 import ServantProfile from '../components/ServantProfile';
-import { Settings, Users, MapPin, Gift, BookOpen, CalendarDays, Church, UserMinus, UserCheck, X, MessageCircleWarning, FileText, Crown, ArrowRight, Bell, Star, PhoneCall, Award, ChevronRight, QrCode, CreditCard, Target, CheckCircle, UserCircle, Music, Trophy, Flame, User } from 'lucide-react';
+import { Settings, Users, MapPin, Gift, BookOpen, CalendarDays, Church, UserMinus, UserCheck, X, MessageCircleWarning, FileText, Crown, ArrowRight, Bell, Star, PhoneCall, Award, ChevronRight, QrCode, CreditCard, Target, CheckCircle, UserCircle, Music, Trophy, Flame, User, ShieldCheck } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { firestore } from '../db/firebase';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -15,6 +15,8 @@ import { calculateExactAge } from '../utils/dateUtils';
 import { TENANT_CONFIG } from '../config/tenantConfig';
 import { handleImageError } from '../utils/imageUtils';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import { formatLocalDate, isFriday, getServiceWeekRange } from '../utils/serviceWeekUtils';
+import { isStrictAdminSession } from '../utils/adminAuth';
 
 export default function Home() {
     const navigate = useNavigate();
@@ -44,7 +46,7 @@ export default function Home() {
     const [isHydrating, setIsHydrating] = useState(true);
 
     const readAuthState = () => {
-        const syncKey = String(localStorage.getItem('currentSyncKey') || '');
+        const syncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
         let servant = {};
         try { servant = JSON.parse(localStorage.getItem('currentServant') || '{}'); } catch (e) {}
         
@@ -56,6 +58,7 @@ export default function Home() {
 
     const [authState, setAuthState] = useState(readAuthState);
     const { currentSyncKey, currentServant, isMaster, isLeadership } = authState;
+    const canAccessServantsHub = isStrictAdminSession();
 
     // جلب إعدادات الكنيسة والخدمة
     const [appSettings, setAppSettings] = useState({ khedmaName: "الخدمة", osraName: "الأسرة", osraLogo: "", khedmaLogo: "" });
@@ -64,10 +67,7 @@ export default function Home() {
 
     const [activeWidget, setActiveWidget] = useState(() => localStorage.getItem('preferredWidget') || 'BIRTHDAYS');
 
-    const targetDate = useMemo(() => {
-        const d = new Date();
-        return d.toISOString().split('T')[0];
-    }, []);
+    const targetDate = useMemo(() => formatLocalDate(new Date()), []);
 
     // عزل البيانات: كل أسرة تشوف أطفالها النشطين فقط عبر المصدر الموحد
     const children = useLiveQuery(async () => {
@@ -86,7 +86,7 @@ export default function Home() {
     // عدد الأحداث العامة الغير مقروءة
     const unseenGlobalEventsCount = useLiveQuery(() => {
         const lastViewed = parseInt(localStorage.getItem('lastSeenGlobalEventTime') || '0', 10);
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = formatLocalDate(new Date());
         return db.events.filter(e => {
             const isGlobal = e.isGlobal === true || e.syncKey === 'global';
             return isGlobal && (e.date >= todayStr) && ((e.createdAt || 0) > lastViewed);
@@ -271,14 +271,20 @@ export default function Home() {
 
     const getReportData = () => {
         let list = [];
+        const isTargetFriday = isFriday(targetDate);
+        const thursdayDate = isTargetFriday ? getServiceWeekRange(targetDate).thursdayDate : '';
+        const attendedTasbeha = (c) => isTargetFriday
+            ? (c.last_tasbeha === targetDate || c.last_tasbeha === thursdayDate)
+            : (c.last_tasbeha === targetDate);
+
         if (modalState.type === 'absent') {
-            list = (children || []).filter(c => c.last_service !== targetDate && c.last_liturgy !== targetDate && c.last_tasbeha !== targetDate);
+            list = (children || []).filter(c => c.last_service !== targetDate && c.last_liturgy !== targetDate && !attendedTasbeha(c));
         } else if (modalState.type === 'service') {
             list = (children || []).filter(c => c.last_service === targetDate);
         } else if (modalState.type === 'liturgy') {
             list = (children || []).filter(c => c.last_liturgy === targetDate);
         } else if (modalState.type === 'tasbeha') {
-            list = (children || []).filter(c => c.last_tasbeha === targetDate);
+            list = (children || []).filter(attendedTasbeha);
         }
 
         return {
@@ -468,20 +474,42 @@ export default function Home() {
 
 
 
-                {/* لوحة الكاهن الشاملة (تظهر فقط للأدمن/الكاهن) */}
-                {isMaster && currentServant.role !== 'أمين مرحلة' && (
-                    <Link to="/master-dashboard" className="mb-8 flex items-center justify-between bg-linear-to-r from-amber-500 to-yellow-500 p-4 rounded-3xl shadow-lg shadow-amber-500/20 active:scale-95 transition-transform border border-amber-300">
-                        <div className="flex items-center gap-3 text-white">
-                            <div className="bg-white/20 p-2 rounded-xl backdrop-blur-sm">
-                                <Crown size={24} />
-                            </div>
-                            <div>
-                                <h2 className="font-black text-lg">لوحة الكاهن الشاملة</h2>
-                                <p className="text-[10px] font-bold text-amber-50">مراقبة جميع الأسر والمخدومين</p>
-                            </div>
-                        </div>
-                        <ArrowRight size={20} className="text-white opacity-80" />
-                    </Link>
+                {/* لوحة الكاهن الشاملة + فصل الخدام (تظهر فقط للأدمن/الكاهن) */}
+                {((isMaster && currentServant.role !== 'أمين مرحلة') || canAccessServantsHub) && (
+                    <div className="mb-8 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        {isMaster && currentServant.role !== 'أمين مرحلة' && (
+                            <Link to="/master-dashboard" className={`flex items-center justify-between bg-linear-to-r from-amber-500 to-yellow-500 p-4 rounded-3xl shadow-lg shadow-amber-500/20 active:scale-95 transition-transform border border-amber-300 ${!canAccessServantsHub ? 'sm:col-span-2' : ''}`}>
+                                <div className="flex items-center gap-3 text-white">
+                                    <div className="bg-white/20 p-2 rounded-xl backdrop-blur-sm">
+                                        <Crown size={24} />
+                                    </div>
+                                    <div>
+                                        <h2 className="font-black text-lg">لوحة الكاهن الشاملة</h2>
+                                        <p className="text-[10px] font-bold text-amber-50">مراقبة جميع الأسر والمخدومين</p>
+                                    </div>
+                                </div>
+                                <ArrowRight size={20} className="text-white opacity-80" />
+                            </Link>
+                        )}
+                        {canAccessServantsHub && (
+                            <Link
+                                to="/admin/servants-hub"
+                                className={`flex items-center justify-between p-4 rounded-3xl shadow-lg active:scale-95 transition-transform border border-amber-400/50 text-amber-100 ${!(isMaster && currentServant.role !== 'أمين مرحلة') ? 'sm:col-span-2' : ''}`}
+                                style={{ background: 'linear-gradient(135deg, #111C3D 0%, #1B2A59 62%, #8C621E 100%)' }}
+                            >
+                                <div className="flex items-center gap-3">
+                                    <div className="bg-amber-400/20 border border-amber-300/40 p-2 rounded-xl backdrop-blur-sm text-amber-200">
+                                        <ShieldCheck size={24} />
+                                    </div>
+                                    <div>
+                                        <h2 className="font-black text-lg text-amber-100">فصل الخدام</h2>
+                                        <p className="text-[10px] font-bold text-amber-200/85">متابعة حضور وخدمة الخدام — خاص بالأدمن فقط</p>
+                                    </div>
+                                </div>
+                                <ArrowRight size={20} className="text-amber-200 opacity-85" />
+                            </Link>
+                        )}
+                    </div>
                 )}
 
                 {/* Classes Dashboard (Central Control Room) */}

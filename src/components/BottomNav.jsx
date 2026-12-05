@@ -1,14 +1,12 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { CheckCheck, MapPin, Award, Info, Home } from 'lucide-react';
-import useSyncStatus from '../hooks/useSyncStatus';
 
 export default function BottomNav() {
     const location = useLocation();
     const currentPath = location.pathname;
-    const { status, dirtyCount, label } = useSyncStatus();
 
-    const currentSyncKey = localStorage.getItem('currentSyncKey');
+    const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
     const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
 
     if (
@@ -32,34 +30,8 @@ export default function BottomNav() {
         ? allNavItems.filter(item => item.path === '/info-directory')
         : allNavItems;
 
-    const indicatorConfig = {
-        synced: {
-            dotColor: 'bg-emerald-500',
-            pingColor: 'bg-emerald-400',
-            textColor: 'text-emerald-700',
-            showPing: true,
-            animateClass: 'animate-ping',
-        },
-        syncing: {
-            dotColor: 'bg-amber-500',
-            pingColor: 'bg-amber-400',
-            textColor: 'text-amber-700',
-            showPing: true,
-            animateClass: 'animate-pulse',
-        },
-        offline: {
-            dotColor: 'bg-rose-500',
-            pingColor: '',
-            textColor: 'text-rose-600',
-            showPing: false,
-            animateClass: '',
-        },
-    };
-
-    const indicator = indicatorConfig[status] || indicatorConfig.synced;
-
     return (
-        <div className="fixed bottom-[env(safe-area-inset-bottom,0.75rem)] left-0 right-0 z-[100] px-2 sm:px-4 flex justify-center pointer-events-none pb-2 sm:pb-4">
+        <div className="fixed bottom-[env(safe-area-inset-bottom,0.75rem)] left-0 right-0 z-[100] px-2 sm:px-4 flex justify-center pointer-events-none pb-2 sm:pb-4 print:hidden no-print">
             <nav className="bg-[#FFFDF7]/95 backdrop-blur-xl rounded-[2rem] border border-[#C8942E]/30 shadow-2xl shadow-[#1B2A59]/15 p-1.5 sm:p-2 pointer-events-auto flex items-center gap-1 sm:gap-2 flex-nowrap shrink-0 max-w-full overflow-x-auto no-scrollbar">
                 <Link
                     to="/"
@@ -96,29 +68,6 @@ export default function BottomNav() {
                             </Link>
                         );
                     })}
-                </div>
-
-                <div className="w-px h-6 sm:h-8 bg-[#C8942E]/25 shrink-0 mx-0.5" />
-
-                <div
-                    className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full select-none shrink-0"
-                    title={
-                        status === 'synced'
-                            ? 'متصل ومتزامن بالكامل'
-                            : status === 'syncing'
-                                ? `${dirtyCount} سجل بانتظار المزامنة`
-                                : 'أوفلاين — يتم الحفظ محلياً'
-                    }
-                >
-                    <span className="relative flex h-2.5 w-2.5 shrink-0">
-                        {indicator.showPing && (
-                            <span className={`${indicator.animateClass} absolute inline-flex h-full w-full rounded-full ${indicator.pingColor} opacity-75`} />
-                        )}
-                        <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${indicator.dotColor}`} />
-                    </span>
-                    <span className={`text-[10px] sm:text-xs font-black whitespace-nowrap ${indicator.textColor}`}>
-                        {label}
-                    </span>
                 </div>
             </nav>
         </div>

@@ -20,6 +20,7 @@ import {
 import { getAvatarUrl, isLikelyImageFile } from '../utils/imageUtils';
 import { uploadImageToCloudinary } from '../utils/cloudinary';
 import { saveAndSyncChildEdit, getCurrentServantModificationName } from '../db/sync';
+import { beginActiveUpload, endActiveUpload, getSyncState } from '../db/syncState';
 import { buildEgyptContactLinks } from '../utils/nameUtils';
 import ChildPhotoPicker from '../components/ChildPhotoPicker';
 
@@ -34,6 +35,7 @@ export default function ChildInfo() {
 
     // تحديث البيانات في الخلفية فور فتح البروفايل
     useEffect(() => {
+        if (getSyncState().activeUploadCount > 0) return;
         triggerAutoSync();
     }, [triggerAutoSync]);
 
@@ -53,27 +55,35 @@ export default function ChildInfo() {
             return;
         }
         setIsUploadingPhoto(true);
+        beginActiveUpload();
         try {
             const imageResult = await uploadImageToCloudinary(file, 'image');
-            if (imageResult) {
-                const modifier = getCurrentServantModificationName();
-                await saveAndSyncChildEdit(
-                    child.id,
-                    {
-                        profilePic: imageResult,
-                        photoExplicitlyRemoved: false,
-                        lastModifiedBy: modifier,
-                        updatedAt: Date.now(),
-                        isDirty: true
-                    },
-                    modifier
-                );
-                triggerAutoSync();
+            if (!imageResult) {
+                alert('تعذر تجهيز الصورة المختارة، يرجى المحاولة مرة أخرى.');
+                return;
             }
+            const modifier = getCurrentServantModificationName();
+            const saved = await saveAndSyncChildEdit(
+                child.id,
+                {
+                    profilePic: imageResult,
+                    photoExplicitlyRemoved: false,
+                    lastModifiedBy: modifier,
+                    updatedAt: Date.now(),
+                    isDirty: true
+                },
+                modifier
+            );
+            if (!saved) {
+                alert('تعذر حفظ الصورة في سجل المخدوم، يرجى المحاولة مرة أخرى.');
+                return;
+            }
+            triggerAutoSync();
         } catch (err) {
             console.error('[ChildInfo] Photo update failed:', err);
             alert(err?.message || 'تعذر تحديث الصورة حالياً، يرجى المحاولة مرة أخرى.');
         } finally {
+            endActiveUpload();
             setIsUploadingPhoto(false);
         }
     };
@@ -81,9 +91,10 @@ export default function ChildInfo() {
     const handleProfilePhotoClear = async () => {
         if (!child || !window.confirm('هل تريد حذف صورة المخدوم الحالية؟')) return;
         setIsUploadingPhoto(true);
+        beginActiveUpload();
         try {
             const modifier = getCurrentServantModificationName();
-            await saveAndSyncChildEdit(
+            const saved = await saveAndSyncChildEdit(
                 child.id,
                 {
                     profilePic: '',
@@ -94,11 +105,16 @@ export default function ChildInfo() {
                 },
                 modifier
             );
+            if (!saved) {
+                alert('تعذر حذف الصورة من سجل المخدوم حالياً.');
+                return;
+            }
             triggerAutoSync();
         } catch (err) {
             console.error('[ChildInfo] Photo clear failed:', err);
             alert('تعذر حذف الصورة حالياً.');
         } finally {
+            endActiveUpload();
             setIsUploadingPhoto(false);
         }
     };

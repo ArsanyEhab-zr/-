@@ -5,7 +5,7 @@ import { doc, getDoc, updateDoc, setDoc, collection, query, where, getDocs } fro
 import { firestore } from '../db/firebase';
 import { db } from '../db/database';
 import { uploadImageToCloudinary } from '../utils/cloudinary';
-import { compressImageToBase64, handleImageError, getAvatarUrl } from '../utils/imageUtils';
+import { compressImageToBase64, handleImageError, getAvatarUrl, isLikelyImageFile, getServantRawPhoto } from '../utils/imageUtils';
 
 // Role badge config — color-coded with Lucide icons
 const ROLE_BADGES = {
@@ -28,8 +28,9 @@ const DEFAULT_BADGE = { bg: 'bg-slate-100', text: 'text-slate-600', border: 'bor
  * @param {boolean}     props.isOpen      - Controls modal visibility.
  * @param {Function}    props.onClose     - Callback to close the modal.
  * @param {boolean}     props.readOnly    - If true, disables editing (admin view). Defaults to false.
+ * @param {Object|null} props.liveAttendanceStats - Optional pre-computed canonical live attendance stats from hub.
  */
-export default function ServantProfile({ servantData = null, isOpen = false, onClose, readOnly = false }) {
+export default function ServantProfile({ servantData = null, isOpen = false, onClose, readOnly = false, liveAttendanceStats = null }) {
     // ─── Determine view mode ───
     // Use React state for currentServant so updates trigger re-renders
     const [localServant, setLocalServant] = useState(() => {
@@ -68,13 +69,12 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
     }, [servant.assignedOsra, servant.syncKey]);
 
     // ─── Stable key for servant identity (prevents infinite re-renders) ───
-    const servantUID = servant.uid || servant.phone || '';
+    const servantUID = servant.canonicalId || servant.uid || servant.id || servant.phone || '';
+    const hasLiveStats = Boolean(liveAttendanceStats && typeof liveAttendanceStats === 'object');
 
-    // ─── Fetch all-time attendance count from Firestore ───
+    // ─── Fetch all-time attendance count from Firestore (skipped when liveAttendanceStats is supplied) ───
     useEffect(() => {
-        if (!isOpen || !servantUID) {
-            setAttendanceCount(0);
-            setIsLoadingAttendance(false);
+        if (hasLiveStats || !isOpen || !servantUID) {
             return;
         }
 
@@ -84,7 +84,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
             try {
                 // Query ServantAttendance where uid matches
                 const attendanceRef = collection(firestore, 'ServantAttendance');
-                const q = query(attendanceRef, where('uid', '==', servantUID));
+                const q = query(attendanceRef, where('uid', '==', servant.uid || servant.phone || servantUID));
                 const snapshot = await getDocs(q);
 
                 if (cancelled) return;
@@ -106,7 +106,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
         fetchAttendance();
 
         return () => { cancelled = true; };
-    }, [isOpen, servantUID]);
+    }, [isOpen, servantUID, hasLiveStats, servant.uid, servant.phone]);
 
     // ─── Re-read localStorage when modal opens (in case data changed externally) ───
     useEffect(() => {
@@ -125,7 +125,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
             setConfessionFather(servant.confessionFather || servant.fatherConfessor || '');
             setBirthDate(servant.birthDate || '');
             setNotes(servant.notes || servant.specialNotes || '');
-            setPhotoURL(servant.photoURL || servant.profileImage || servant.profilePic || '');
+            setPhotoURL(getServantRawPhoto(servant) || servant.photoURL || servant.profileImage || servant.profilePic || '');
             setSaveSuccess(false);
             setEditingAddress(false);
             setEditingConfession(false);
@@ -136,13 +136,25 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isOpen, servantUID]);
 
+    const effectivePhotoURL = canEdit
+        ? photoURL
+        : (getServantRawPhoto(servant) || servant.photoURL || servant.profileImage || servant.profilePic || '');
+    const effectiveAddress = canEdit ? address : (servant.address || '');
+    const effectiveConfessionFather = canEdit ? confessionFather : (servant.confessionFather || servant.fatherConfessor || '');
+    const effectiveBirthDate = canEdit ? birthDate : (servant.birthDate || '');
+    const effectiveNotes = canEdit ? notes : (servant.notes || servant.specialNotes || '');
+    const effectiveIsLoadingAttendance = hasLiveStats ? false : (servantUID ? isLoadingAttendance : false);
+    const effectiveAttendanceCount = hasLiveStats
+        ? (liveAttendanceStats.presentCount ?? liveAttendanceStats.allTimePresentCount ?? 0)
+        : (servantUID ? attendanceCount : 0);
+
     // ─── Image Upload Handler with Offline Fallback ───
     const handleImageUpload = async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
 
-        // Validate file type & size
-        if (!file.type.startsWith('image/')) {
+        // Validate file type & size (supports Android empty-MIME and iOS HEIC/HEIF)
+        if (!isLikelyImageFile(file)) {
             alert(' يرجى اختيار صورة صالحة.');
             return;
         }
@@ -250,10 +262,11 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
         // Read the freshest localStorage copy (not stale closure)
         let freshServant;
         try { freshServant = JSON.parse(localStorage.getItem('currentServant') || '{}'); } catch { freshServant = localServant; }
-        const uid = freshServant.uid || freshServant.phone;
-        let updatedServantRecord = { ...freshServant, ...updates };
+        const stampedUpdates = { ...updates, updatedAt: new Date().toISOString() };
+        const uid = freshServant.uid || freshServant.id || freshServant.phone;
+        let updatedServantRecord = { ...freshServant, ...stampedUpdates };
 
-        console.log('[ServantProfile] Attempting update for UID:', uid, '| Updates:', JSON.stringify(updates));
+        console.log('[ServantProfile] Attempting update for UID:', uid, '| Updates:', JSON.stringify(stampedUpdates));
 
         // 1. Update mainConfig.servants array in Firestore
         try {
@@ -263,17 +276,19 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 const config = configSnap.data();
                 const servantsList = config.servants || [];
 
-                // Robust matching: try phone first (most reliable), then uid
+                // Robust matching: try phone first (most reliable), then uid/id, then name
                 const servantPhone = freshServant.phone;
                 const servantUid = freshServant.uid;
+                const servantId = freshServant.id;
                 const idx = servantsList.findIndex(s =>
                     (servantPhone && s.phone === servantPhone) ||
                     (servantUid && s.uid === servantUid) ||
+                    (servantId && String(s.id) === String(servantId)) ||
                     (freshServant.name && s.name === freshServant.name)
                 );
 
                 if (idx > -1) {
-                    servantsList[idx] = { ...servantsList[idx], ...updates };
+                    servantsList[idx] = { ...servantsList[idx], ...stampedUpdates };
                     updatedServantRecord = servantsList[idx];
 
                     await updateDoc(configRef, { servants: servantsList });
@@ -281,12 +296,13 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 }
             }
 
-            // Also update the servants collection doc if present
-            if (freshServant.uid) {
+            // Also update the servants collection doc (fallback to id when uid is absent)
+            const servantDocId = freshServant.uid || freshServant.id;
+            if (servantDocId) {
                 try {
-                    const sDocRef = doc(firestore, 'servants', String(freshServant.uid));
-                    await setDoc(sDocRef, updates, { merge: true });
-                } catch (_) {}
+                    const sDocRef = doc(firestore, 'servants', String(servantDocId));
+                    await setDoc(sDocRef, stampedUpdates, { merge: true });
+                } catch (_) { /* ignore optional enrichment doc errors */ }
             }
         } catch (err) {
             console.error('[ServantProfile] Firestore update error:', err);
@@ -300,14 +316,16 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
             const servantsList = localSettings.servants || [];
             const servantPhone = freshServant.phone;
             const servantUid = freshServant.uid;
+            const servantId = freshServant.id;
             const idx = servantsList.findIndex(s =>
                 (servantPhone && s.phone === servantPhone) ||
                 (servantUid && s.uid === servantUid) ||
+                (servantId && String(s.id) === String(servantId)) ||
                 (freshServant.name && s.name === freshServant.name)
             );
 
             if (idx > -1) {
-                servantsList[idx] = { ...servantsList[idx], ...updates };
+                servantsList[idx] = { ...servantsList[idx], ...stampedUpdates };
                 localSettings.servants = servantsList;
                 localStorage.setItem('appSettings', JSON.stringify(localSettings));
             }
@@ -320,7 +338,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
             if (updatedServantRecord.phone) {
                 const existing = await db.servants.where('phone').equals(updatedServantRecord.phone).first();
                 if (existing) {
-                    await db.servants.put({ ...existing, ...updates });
+                    await db.servants.put({ ...existing, ...stampedUpdates });
                 } else if (updatedServantRecord.id) {
                     await db.servants.put(updatedServantRecord);
                 }
@@ -333,17 +351,17 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
         if (isSelfView) {
             setLocalServant(updatedServantRecord);
         }
-        if (updates.photoURL) setPhotoURL(updates.photoURL);
-        if (updates.address !== undefined) setAddress(updates.address);
-        if (updates.confessionFather !== undefined) setConfessionFather(updates.confessionFather);
-        if (updates.birthDate !== undefined) setBirthDate(updates.birthDate);
-        if (updates.notes !== undefined) setNotes(updates.notes);
+        if (stampedUpdates.photoURL) setPhotoURL(stampedUpdates.photoURL);
+        if (stampedUpdates.address !== undefined) setAddress(stampedUpdates.address);
+        if (stampedUpdates.confessionFather !== undefined) setConfessionFather(stampedUpdates.confessionFather);
+        if (stampedUpdates.birthDate !== undefined) setBirthDate(stampedUpdates.birthDate);
+        if (stampedUpdates.notes !== undefined) setNotes(stampedUpdates.notes);
 
         // 5. Broadcast real-time profile update event across the entire application
         try {
             window.dispatchEvent(new CustomEvent('servant-updated', { detail: updatedServantRecord }));
             window.dispatchEvent(new Event('storage'));
-        } catch (_) {}
+        } catch (_) { /* ignore event dispatch errors */ }
     };
 
     // ─── Don't render if closed ───
@@ -387,9 +405,9 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                 {/* ═══ Avatar (overlapping header) ═══ */}
                 <div className="relative -mt-16 flex flex-col items-center mb-2 z-10">
                     <div className="relative group">
-                        {photoURL ? (
+                        {effectivePhotoURL ? (
                             <img
-                                src={getAvatarUrl(photoURL)}
+                                src={getAvatarUrl(effectivePhotoURL)}
                                 alt={servant.name}
                                 onError={handleImageError}
                                 className="w-28 h-28 rounded-full object-cover border-4 border-white shadow-xl bg-slate-100"
@@ -498,7 +516,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                                     ) : (
                                         <div className="flex items-center gap-2">
                                             <p className="text-sm font-black text-emerald-800 flex-1 truncate">
-                                                {address || servant.address || 'لم يتم إضافة عنوان'}
+                                                {effectiveAddress || 'لم يتم إضافة عنوان'}
                                             </p>
                                             {canEdit && (
                                                 <button
@@ -548,7 +566,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                                     ) : (
                                         <div className="flex items-center gap-2">
                                             <p className="text-sm font-black text-purple-800 flex-1 truncate">
-                                                {confessionFather || servant.confessionFather || servant.fatherConfessor || 'لم يتم تحديد أب الاعتراف'}
+                                                {effectiveConfessionFather || 'لم يتم تحديد أب الاعتراف'}
                                             </p>
                                             {canEdit && (
                                                 <button
@@ -592,7 +610,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                                     ) : (
                                         <div className="flex items-center gap-2">
                                             <p className="text-sm font-black text-sky-800 flex-1 truncate">
-                                                {birthDate || servant.birthDate || 'لم يتم تسجيل تاريخ الميلاد'}
+                                                {effectiveBirthDate || 'لم يتم تسجيل تاريخ الميلاد'}
                                             </p>
                                             {canEdit && (
                                                 <button
@@ -637,7 +655,7 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                                     ) : (
                                         <div className="flex items-center gap-2">
                                             <p className="text-sm font-black text-amber-800 flex-1 truncate">
-                                                {notes || servant.notes || servant.specialNotes || 'لا توجد ملاحظات'}
+                                                {effectiveNotes || 'لا توجد ملاحظات'}
                                             </p>
                                             {canEdit && (
                                                 <button
@@ -663,26 +681,62 @@ export default function ServantProfile({ servantData = null, isOpen = false, onC
                                 <div className="w-14 h-14 rounded-2xl bg-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
                                     <CalendarCheck size={28} />
                                 </div>
-                                <div className="flex-1">
-                                    <p className="text-xs font-bold text-indigo-300 mb-1">إجمالي مرات الحضور</p>
-                                    {isLoadingAttendance ? (
+                                <div className="flex-1 min-w-0">
+                                    <p className="text-xs font-bold text-indigo-300 mb-1">
+                                        {hasLiveStats ? 'سجل الحضور المباشر (بدون تكرار)' : 'إجمالي مرات الحضور'}
+                                    </p>
+                                    {effectiveIsLoadingAttendance ? (
                                         <div className="flex items-center gap-2">
                                             <Loader2 size={20} className="text-amber-400 animate-spin" />
                                             <span className="text-sm font-bold text-indigo-300">جاري الحساب...</span>
                                         </div>
                                     ) : (
-                                        <div className="flex items-baseline gap-2">
-                                            <span className="text-4xl font-black text-white">{attendanceCount}</span>
-                                            <span className="text-sm font-bold text-indigo-400">مرة</span>
+                                        <div className="flex items-baseline gap-2 flex-wrap tabular-nums">
+                                            <span className="text-4xl font-black text-white">
+                                                {effectiveAttendanceCount}
+                                            </span>
+                                            <span className="text-sm font-bold text-indigo-300">حضور</span>
+                                            {hasLiveStats && liveAttendanceStats.attendancePct !== null && (
+                                                <span className="mr-auto px-2.5 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/35 text-amber-200 text-xs font-black">
+                                                    {liveAttendanceStats.attendancePct}%
+                                                </span>
+                                            )}
                                         </div>
                                     )}
                                 </div>
                             </div>
 
-                            {/* Mini description */}
-                            <p className="text-[10px] font-bold text-indigo-400 mt-3 relative z-10">
-                                يشمل جميع سجلات الحضور المسجلة من بداية الخدمة
-                            </p>
+                            {hasLiveStats ? (
+                                <div className="relative z-10 mt-3.5 pt-3 border-t border-white/10 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2 text-[11px] font-black tabular-nums">
+                                        <span className="text-emerald-300">حضور: {liveAttendanceStats.presentCount ?? 0}</span>
+                                        <span className="text-amber-300">اعتذار: {liveAttendanceStats.excusedCount ?? 0}</span>
+                                        <span className="text-rose-300">غياب: {liveAttendanceStats.absentCount ?? 0}</span>
+                                        <span className="text-indigo-300">الإجمالي: {liveAttendanceStats.allTimePresentCount ?? liveAttendanceStats.presentCount ?? 0}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="px-2 py-0.5 rounded-lg bg-white/10 text-indigo-100 text-[10px] font-bold tabular-nums">
+                                            قداس ({liveAttendanceStats.liturgyCount ?? 0})
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-lg bg-white/10 text-indigo-100 text-[10px] font-bold tabular-nums">
+                                            تسبحة ({liveAttendanceStats.tasbehaCount ?? 0})
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-lg bg-white/10 text-indigo-100 text-[10px] font-bold tabular-nums">
+                                            تحضير ({liveAttendanceStats.preparationCount ?? 0})
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-lg bg-white/10 text-indigo-100 text-[10px] font-bold tabular-nums">
+                                            اجتماع ({liveAttendanceStats.meetingCount ?? 0})
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-lg bg-white/10 text-indigo-100 text-[10px] font-bold tabular-nums">
+                                            افتقاد ({liveAttendanceStats.visitationCount ?? 0})
+                                        </span>
+                                    </div>
+                                </div>
+                            ) : (
+                                <p className="text-[10px] font-bold text-indigo-400 mt-3 relative z-10">
+                                    يشمل جميع سجلات الحضور المسجلة من بداية الخدمة
+                                </p>
+                            )}
                         </div>
                     </div>
                 </div>

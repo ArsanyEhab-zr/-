@@ -12,7 +12,34 @@ import {
     buildEgyptContactLinks
 } from '../src/utils/nameUtils.js';
 import { getActiveValidChildren } from '../src/utils/activeChildrenFilter.js';
-import { isLikelyImageFile, isHeicImageFile } from '../src/utils/imageUtils.js';
+import {
+    isLikelyImageFile,
+    isHeicImageFile,
+    resolveProtectedProfilePic,
+    isValidPersistableImage
+} from '../src/utils/imageUtils.js';
+import {
+    resetSyncState,
+    setSyncState,
+    computeIsUpToDate,
+    getSyncBadgeSummary,
+    beginActiveUpload,
+    endActiveUpload
+} from '../src/db/syncState.js';
+import {
+    mergeChildRecordsPreservingPhoto,
+    isSystemOrAccidentalDelete,
+    resolveCrossClassDuplicatesCore
+} from '../src/utils/syncCore.js';
+import { isStrictAdminSession } from '../src/utils/adminAuth.js';
+import {
+    getServiceWeekFriday,
+    getAttendanceServiceWeekId
+} from '../src/utils/serviceWeekUtils.js';
+import {
+    buildEndOfDayAttendanceReport,
+    formatEndOfDayWhatsAppText
+} from '../src/utils/attendanceReportUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -197,7 +224,12 @@ test('Mobile/HEIC Image Pipeline: isLikelyImageFile, isHeicImageFile, URL.create
     assert.ok(pickerSrc.includes('capture="environment"'), 'Camera input must set capture="environment"');
     assert.ok(pickerSrc.includes("e.target.value = ''"), 'Photo input must reset value after selection');
     assert.ok(pickerSrc.includes('track.stop()'), 'Webcam modal must release tracks via track.stop()');
-    assert.ok(pickerSrc.includes("key={photoUrl || 'placeholder'}"), 'Avatar img must use React key + imgError state');
+    assert.ok(
+        (pickerSrc.includes("key={photoUrl || 'placeholder'}") ||
+            pickerSrc.includes("key={`${photoUrl || 'placeholder'}-${cacheBustToken}`}")) &&
+            pickerSrc.includes('imgError'),
+        'Avatar img must use React key + imgError state'
+    );
 });
 
 test('Smart Arabic Search, Normalized Egypt Contact Links, New Typography & Auto-Refresh PWA', () => {
@@ -224,4 +256,305 @@ test('Smart Arabic Search, Normalized Egypt Contact Links, New Typography & Auto
     const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.jsx'), 'utf8');
     assert.ok(mainSrc.includes('controllerchange'), 'main.jsx must auto-reload on SW controllerchange');
     assert.ok(mainSrc.includes('visibilitychange'), 'main.jsx must check for SW updates on visibilitychange');
+});
+
+test('Test A (Real-Time Sync & Live Badge): syncState transitions + realtime listener & ghost-prune guarantees', () => {
+    const syncedLabel = 'أنت على آخر تحديث';
+    const staleLabel = 'خلي بالك: أنت مش على آخر تحديث';
+
+    // Healthy live-synced state -> MUST show synced badge
+    const syncedState = resetSyncState({
+        isOnline: true,
+        realtimeConnected: true,
+        fromCache: false,
+        listenerError: null,
+        lastSyncError: null,
+        isSyncing: false,
+        dirtyCount: 0,
+        activeUploadCount: 0
+    });
+    assert.equal(computeIsUpToDate(syncedState), true);
+    assert.equal(getSyncBadgeSummary(syncedState).label, syncedLabel);
+    assert.equal(getSyncBadgeSummary(syncedState).tone, 'synced');
+
+    // Offline -> MUST show warning/offline label
+    setSyncState({ isOnline: false });
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+    assert.equal(getSyncBadgeSummary().tone, 'offline');
+
+    // Back online, dirtyCount > 0 -> MUST NOT show up-to-date
+    setSyncState({ isOnline: true, dirtyCount: 2 });
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+
+    // fromCache === true -> MUST NOT show up-to-date
+    setSyncState({ dirtyCount: 0, fromCache: true });
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+
+    // listenerError -> MUST NOT show up-to-date
+    setSyncState({ fromCache: false, listenerError: 'permission-denied' });
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+    assert.equal(getSyncBadgeSummary().tone, 'error');
+
+    // isSyncing === true -> MUST NOT show up-to-date
+    setSyncState({ listenerError: null, isSyncing: true });
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+
+    // beginActiveUpload / endActiveUpload lifecycle
+    setSyncState({ isSyncing: false });
+    assert.equal(computeIsUpToDate(), true);
+    beginActiveUpload();
+    assert.equal(computeIsUpToDate(), false);
+    assert.equal(getSyncBadgeSummary().label, staleLabel);
+    endActiveUpload();
+    assert.equal(computeIsUpToDate(), true);
+    assert.equal(getSyncBadgeSummary().label, syncedLabel);
+
+    // Static/behavioral verification of sync.js & useChildrenRealtimeSync.js
+    const syncSrc = fs.readFileSync(path.join(ROOT, 'src/db/sync.js'), 'utf8');
+    const rtSrc = fs.readFileSync(path.join(ROOT, 'src/hooks/useChildrenRealtimeSync.js'), 'utf8');
+
+    assert.ok(syncSrc.includes('deleted: false'), 'reconcileClassChildren must reset deleted: false on active records');
+    assert.ok(syncSrc.includes('isDeleted: false'), 'reconcileClassChildren must reset isDeleted: false on active records');
+    assert.ok(syncSrc.includes('mergedIntoCode: null'), 'reconcileClassChildren must clear mergedIntoCode on active records');
+
+    assert.ok(rtSrc.includes('deleted: false'), 'useChildrenRealtimeSync must reset deleted: false');
+    assert.ok(rtSrc.includes('isDeleted: false'), 'useChildrenRealtimeSync must reset isDeleted: false');
+    assert.ok(rtSrc.includes('mergedIntoCode: null'), 'useChildrenRealtimeSync must clear mergedIntoCode');
+    assert.ok(!rtSrc.includes('useLocation('), 'useChildrenRealtimeSync must be decoupled from useLocation/location.pathname');
+    assert.ok(
+        rtSrc.includes('row.isDirty === true || row.isDirty === 1') && rtSrc.includes('db.children.bulkDelete(ghostIds)'),
+        'useChildrenRealtimeSync must safely prune only non-dirty server-deleted ghost rows'
+    );
+});
+
+test('Test B (Photo Persistence): poisoned flag recovery, 85-char Cloudinary URL, merge protection & upload-safe SW reload', () => {
+    const validCloudinary85 = 'https://res.cloudinary.com/kenonia-church/image/upload/v1733420000/students/ab123.jpg';
+    assert.equal(validCloudinary85.length, 85, 'Test URL must be exactly 85 characters');
+
+    // Poisoned record with photoExplicitlyRemoved: true AND a valid Cloudinary URL MUST return the valid URL
+    const poisoned = {
+        photoExplicitlyRemoved: true,
+        profilePic: 'https://res.cloudinary.com/demo/image/upload/v1/new.jpg'
+    };
+    assert.equal(
+        resolveProtectedProfilePic(poisoned, { profilePic: '' }),
+        'https://res.cloudinary.com/demo/image/upload/v1/new.jpg',
+        'Valid Cloudinary URL must beat stale photoExplicitlyRemoved poison flag'
+    );
+
+    // Explicit removal with empty primary MUST return ''
+    assert.equal(
+        resolveProtectedProfilePic({ photoExplicitlyRemoved: true, profilePic: '' }, { profilePic: validCloudinary85 }),
+        ''
+    );
+
+    // Empty primary without explicit removal MUST preserve secondary photo
+    assert.equal(
+        resolveProtectedProfilePic({ profilePic: '' }, { profilePic: validCloudinary85 }),
+        validCloudinary85
+    );
+
+    // 85-char Cloudinary URL MUST pass isValidPersistableImage
+    assert.equal(isValidPersistableImage(validCloudinary85), true);
+    assert.equal(isValidPersistableImage(''), false);
+    assert.equal(isValidPersistableImage('لا توجد صورة'), false);
+
+    // mergeChildRecordsPreservingPhoto preserves photo and clears stale poison flag when valid photo exists
+    const merged = mergeChildRecordsPreservingPhoto(
+        { id: '2026-B-1111', name: 'مينا جرجس', profilePic: '', updatedAt: 5000 },
+        { id: '2026-B-1111', name: 'مينا جرجس', profilePic: validCloudinary85, updatedAt: 2000 }
+    );
+    assert.equal(merged.profilePic, validCloudinary85);
+    assert.equal(merged.photoExplicitlyRemoved, false);
+
+    const recoveredPoisoned = mergeChildRecordsPreservingPhoto(
+        { id: '2026-B-1111', name: 'مينا جرجس', photoExplicitlyRemoved: true, profilePic: validCloudinary85, updatedAt: 6000 },
+        { id: '2026-B-1111', name: 'مينا جرجس', profilePic: '', updatedAt: 1000 }
+    );
+    assert.equal(recoveredPoisoned.profilePic, validCloudinary85);
+    assert.equal(recoveredPoisoned.photoExplicitlyRemoved, false);
+
+    // Stale cloud snapshot guard & upload-safe SW reload checks
+    const syncSrc = fs.readFileSync(path.join(ROOT, 'src/db/sync.js'), 'utf8');
+    const rtSrc = fs.readFileSync(path.join(ROOT, 'src/hooks/useChildrenRealtimeSync.js'), 'utf8');
+    const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main.jsx'), 'utf8');
+
+    assert.ok(syncSrc.includes('if (cloudTime < localTime)'), 'sync.js must guard against stale cloud snapshots (cloudTime < localTime)');
+    assert.ok(rtSrc.includes('if (localTime > incomingTime)'), 'useChildrenRealtimeSync must guard against stale incoming snapshots');
+    assert.ok(mainSrc.includes('activeUploadCount'), 'main.jsx must defer SW reload while activeUploadCount > 0');
+});
+
+test('Test C (Safe Transfer — Zero Reverse Transfer): cross-student collision guard, newer updatedAt beats stale movedTo & MasterDashboard collision check', async () => {
+    // Scenario 1: Two DIFFERENT students colliding on legacy numeric ID "12" in Class A and Class B
+    const collisionMap = new Map([
+        ['CLASS_A', [{ id: '12', name: 'كيرلس مينا', syncKey: 'CLASS_A', updatedAt: 3000, isDeleted: false }]],
+        ['CLASS_B', [{ id: '12', name: 'مارينا جرجس', syncKey: 'CLASS_B', updatedAt: 4000, isDeleted: false }]]
+    ]);
+    const collisionRes = await resolveCrossClassDuplicatesCore(collisionMap, { writeToCloud: false });
+    assert.equal(collisionRes.crossClassResolvedCount, 0, 'Distinct students sharing numeric ID must NEVER be tombstoned or merged');
+    assert.equal(collisionRes.resolvedClassDocsMap.get('CLASS_A')?.length, 1);
+    assert.equal(collisionRes.resolvedClassDocsMap.get('CLASS_B')?.length, 1);
+    assert.equal(collisionRes.resolvedClassDocsMap.get('CLASS_A')[0].name, 'كيرلس مينا');
+    assert.equal(collisionRes.resolvedClassDocsMap.get('CLASS_B')[0].name, 'مارينا جرجس');
+
+    // Scenario 2: Same student moved C -> A (stale movedTo: 'CLASS_A'), then later A -> B (newer updatedAt in CLASS_B)
+    const chainTransferMap = new Map([
+        ['CLASS_C', [{ id: '2026-B-tr01', name: 'بيشوي سامح فوزي', syncKey: 'CLASS_C', isDeleted: true, movedTo: 'CLASS_A', updatedAt: 1000 }]],
+        ['CLASS_A', [{ id: '2026-B-tr01', name: 'بيشوي سامح فوزي', syncKey: 'CLASS_A', isDeleted: false, updatedAt: 2000 }]],
+        ['CLASS_B', [{ id: '2026-B-tr01', name: 'بيشوي سامح فوزي', syncKey: 'CLASS_B', isDeleted: false, updatedAt: 5000 }]]
+    ]);
+    const chainRes = await resolveCrossClassDuplicatesCore(chainTransferMap, { writeToCloud: false });
+    assert.equal(
+        chainRes.authoritativeClassByChildId.get('2026-B-tr01'),
+        'CLASS_B',
+        'Newer updatedAt in CLASS_B MUST beat stale pointedTargets (movedTo: CLASS_A) — zero reverse transfer'
+    );
+    assert.equal(chainRes.resolvedClassDocsMap.get('CLASS_B')?.length, 1);
+    assert.equal(chainRes.resolvedClassDocsMap.get('CLASS_A')?.length, 0);
+
+    // isSystemOrAccidentalDelete must NOT treat explicit class transfers as accidental deletes
+    assert.equal(isSystemOrAccidentalDelete({ deletedBy: 'نقل إلى فصل آخر' }), false);
+    assert.equal(isSystemOrAccidentalDelete({ deletedBy: 'تلقائي' }), true);
+    assert.equal(isSystemOrAccidentalDelete({ deletedBy: 'SYSTEM' }), true);
+
+    // Verify MasterDashboard.jsx collision check, clean tombstone reset, and collision-free ID allocation
+    const masterSrc = fs.readFileSync(path.join(ROOT, 'src/pages/MasterDashboard.jsx'), 'utf8');
+    assert.ok(masterSrc.includes('getDoc(candidateTargetRef)'), 'MasterDashboard must inspect target doc via getDoc before writing');
+    assert.ok(masterSrc.includes('allocateCollisionFreeDestId'), 'MasterDashboard must allocate a collision-free ID on cross-student collision');
+    assert.ok(masterSrc.includes('deleted: false') && masterSrc.includes('isDeleted: false') && masterSrc.includes('mergedIntoCode: null'), 'MasterDashboard transfer must reset deleted, isDeleted, and mergedIntoCode');
+});
+
+test('Test D (Servant Default Unrecorded): neutral empty defaults and dirty-only saves across Servant follow-up & reports', () => {
+    const followUpSrc = fs.readFileSync(path.join(ROOT, 'src/pages/ServantsFollowUp.jsx'), 'utf8');
+    const selfCheckInSrc = fs.readFileSync(path.join(ROOT, 'src/pages/ServantSelfCheckIn.jsx'), 'utf8');
+    const monthlySrc = fs.readFileSync(path.join(ROOT, 'src/pages/ServantsMonthlyReport.jsx'), 'utf8');
+
+    // ServantsFollowUp.jsx
+    assert.ok(followUpSrc.includes('attendance: ""'), 'ServantsFollowUp must initialize attendance to empty string ""');
+    assert.ok(!followUpSrc.includes('attendance: "حضور"') && !followUpSrc.includes("attendance: 'حضور'"), 'ServantsFollowUp must NEVER default attendance to حضور');
+    assert.ok(followUpSrc.includes('<option value=""') && followUpSrc.includes('غير مسجّل'), 'ServantsFollowUp must expose neutral <option value="">غير مسجّل</option>');
+    assert.ok(followUpSrc.includes('if (dirtyIds.length === 0)'), 'ServantsFollowUp handleSave must abort without writing when dirtyIds.length === 0');
+
+    // ServantSelfCheckIn.jsx
+    assert.ok(selfCheckInSrc.includes('attendance: ""'), 'ServantSelfCheckIn must initialize attendance to ""');
+    assert.ok(selfCheckInSrc.includes("!['حضور', 'غياب', 'اعتذار'].includes(record.attendance)"), 'ServantSelfCheckIn must require explicit selection before saving');
+
+    // ServantsMonthlyReport.jsx
+    assert.ok(
+        monthlySrc.includes("r.attendance === 'حضور'") &&
+            monthlySrc.includes("r.attendance === 'اعتذار'") &&
+            monthlySrc.includes("'غير مسجّل'"),
+        'ServantsMonthlyReport must preserve historical حضور, match explicit اعتذار, and map unrecorded to غير مسجّل'
+    );
+});
+
+test('Test E (Admin-Only Guard for «فصل الخدام»): isStrictAdminSession RBAC & App.jsx route isolation', () => {
+    // Strict Admins in staff edition -> true
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: 'MASTER_ACCESS', servantOverride: { role: 'كاهن' }, isImpersonatingOverride: false }), true);
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: 'ADMIN_MODE', servantOverride: { role: 'Super Admin' }, isImpersonatingOverride: false }), true);
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: '3145', servantOverride: { role: 'كاهن' }, isImpersonatingOverride: false }), true);
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: '3145', servantOverride: { role: 'أدمن مساعد' }, isImpersonatingOverride: false }), true);
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: '3145', servantOverride: { role: 'Super Admin' }, isImpersonatingOverride: false }), true);
+
+    // Regular servants -> false
+    for (const role of ['خادم', 'تاسوني', 'أمين أسرة', 'أمين خدمة']) {
+        assert.equal(
+            isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: '3145', servantOverride: { role }, isImpersonatingOverride: false }),
+            false,
+            `Regular role ${role} must be denied Admin-only hub`
+        );
+    }
+
+    // STAGE_ADMIN / أمين مرحلة -> false
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: 'STAGE_ADMIN', servantOverride: { role: 'أمين مرحلة' }, isImpersonatingOverride: false }), false);
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: 'MASTER_ACCESS', servantOverride: { role: 'أمين مرحلة' }, isImpersonatingOverride: false }), false);
+
+    // Impersonation mode -> false
+    assert.equal(isStrictAdminSession({ editionOverride: 'staff', syncKeyOverride: '3145', servantOverride: { role: 'Super Admin' }, isImpersonatingOverride: true, masterSyncKeyOverride: 'MASTER_ACCESS' }), false);
+
+    // Parent edition -> ALWAYS false even with MASTER_ACCESS + Super Admin
+    assert.equal(isStrictAdminSession({ editionOverride: 'parent', syncKeyOverride: 'MASTER_ACCESS', servantOverride: { role: 'Super Admin' }, isImpersonatingOverride: false }), false);
+
+    // Verify App.jsx wraps all 3 servant admin routes in <AdminOnlyRoute> inside StaffAppShell ONLY
+    const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.jsx'), 'utf8');
+    assert.ok(appSrc.includes('<Route path="/admin/servants-hub" element={<AdminOnlyRoute><ServantsClassHub /></AdminOnlyRoute>} />'));
+    assert.ok(appSrc.includes('<Route path="/admin/servants-followup" element={<AdminOnlyRoute><ServantsFollowUp /></AdminOnlyRoute>} />'));
+    assert.ok(appSrc.includes('<Route path="/admin/servants-report" element={<AdminOnlyRoute><ServantsMonthlyReport /></AdminOnlyRoute>} />'));
+
+    const parentShellStart = appSrc.indexOf('function ParentEditionShell()');
+    const parentShellSrc = appSrc.slice(parentShellStart);
+    assert.ok(!parentShellSrc.includes('/admin/servants-hub'), 'ParentEditionShell must NOT expose /admin/servants-hub');
+    assert.ok(!parentShellSrc.includes('ServantsClassHub'), 'ParentEditionShell must NOT reference ServantsClassHub');
+});
+
+test('Test F (Thursday Tasbeha Weekly Mapping & End-of-Day Report): calendar edge cases, carryover, absentFromAll & 0-emoji WhatsApp', () => {
+    // Calendar mapping edge cases
+    assert.equal(getServiceWeekFriday('2026-12-03'), '2026-12-04', 'Regular Thursday maps to next-day Friday');
+    assert.equal(getServiceWeekFriday('2026-12-04'), '2026-12-04', 'Friday anchors to itself');
+    assert.equal(getServiceWeekFriday('2026-04-30'), '2026-05-01', 'Month-end Thursday maps into next month Friday');
+    assert.equal(getServiceWeekFriday('2026-12-31'), '2027-01-01', 'Year-end Thursday maps into next year Friday');
+    assert.equal(getServiceWeekFriday('2024-02-29'), '2024-03-01', 'Leap-year Thursday maps to March 1 Friday');
+    assert.equal(getServiceWeekFriday('2026-12-09'), '2026-12-04', 'Wednesday belongs to previous Friday service week');
+    assert.equal(getServiceWeekFriday('2026-12-10'), '2026-12-11', 'Next Thursday starts the next service week');
+
+    // Retroactive resolution on legacy record without serviceWeekId
+    assert.equal(
+        getAttendanceServiceWeekId({ childId: '2026-B-0001', date: '2026-12-03', type: 'tasbeha', status: 'present' }),
+        '2026-12-04'
+    );
+
+    // End-of-Day / Service-Week Attendance Report
+    const students = [
+        { id: '2026-B-0001', name: 'كيرلس مينا', gender: 'ولد' },
+        { id: '2026-G-0002', name: 'مارينا جرجس', gender: 'بنت' },
+        { id: '2026-B-0003', name: 'أبانوب سمير', gender: 'ولد' }
+    ];
+    const attendanceRecords = [
+        // Student 1 attended Thursday Tasbeha (carryover!) + Friday Liturgy + Friday Service
+        { childId: '2026-B-0001', date: '2026-12-03', type: 'tasbeha', status: 'present', updatedAt: 1000 },
+        { childId: '2026-B-0001', date: '2026-12-04', type: 'liturgy', status: 'present', updatedAt: 2000 },
+        { childId: '2026-B-0001', date: '2026-12-04', type: 'service', status: 'present', updatedAt: 3000 },
+        // Student 2 attended Friday Service only
+        { childId: '2026-G-0002', date: '2026-12-04', type: 'service', status: 'present', updatedAt: 3100 }
+        // Student 3 attended NOTHING -> absentFromAll
+    ];
+
+    const report = buildEndOfDayAttendanceReport({
+        students,
+        attendanceRecords,
+        selectedDate: '2026-12-04',
+        mode: 'auto'
+    });
+
+    assert.equal(report.mode, 'service_week');
+    assert.equal(report.sessions.liturgy.counts.present, 1);
+    assert.equal(report.sessions.liturgy.counts.absent, 2);
+    assert.equal(report.sessions.service.counts.present, 2);
+    assert.equal(report.sessions.service.counts.absent, 1);
+    assert.equal(report.sessions.tasbeha.counts.present, 1);
+    assert.equal(report.sessions.tasbeha.counts.absent, 2);
+
+    const tasbehaEntry = report.sessions.tasbeha.present[0];
+    assert.equal(tasbehaEntry.child.id, '2026-B-0001');
+    assert.equal(tasbehaEntry.isThursdayCarryover, true, 'Thursday Tasbeha attendance must be tagged as carryover');
+
+    assert.equal(report.overall.totalRegistered, 3);
+    assert.equal(report.overall.attendedAny, 2);
+    assert.equal(report.overall.attendedAll, 1);
+    assert.equal(report.overall.absentFromAll, 1);
+    assert.equal(report.overall.absentFromAllList[0].id, '2026-B-0003');
+
+    const waText = formatEndOfDayWhatsAppText(report, { classNameLabel: 'فصل الأنبا كاراس', includeNames: true });
+    assert.ok(waText.includes('الحاضرون'), 'WhatsApp text must include الحاضرون');
+    assert.ok(waText.includes('الغائبون'), 'WhatsApp text must include الغائبون');
+    assert.ok(waText.includes('(الخميس)'), 'WhatsApp text must tag Thursday Tasbeha carryover with (الخميس)');
+    assert.ok(waText.includes('أبانوب سمير'), 'WhatsApp text must list absentFromAll student');
+
+    const emojiRe = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u2600-\u27BF\uFE0F\u200D]/gu;
+    assert.equal(waText.match(emojiRe), null, 'WhatsApp formatted output must contain ZERO Unicode emojis');
 });

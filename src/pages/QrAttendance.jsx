@@ -10,6 +10,12 @@ import {
     Church, BookOpen, Calendar, ChevronLeft, Save, Music,
     Users, User, QrCode, ClipboardList, Sparkles, PartyPopper, Loader2
 } from 'lucide-react';
+import {
+    formatLocalDate,
+    getServiceWeekFriday,
+    getServiceWeekRange,
+    isThursday
+} from '../utils/serviceWeekUtils';
 
 // ─────────────────────────────────────────────
 // Stage Constants
@@ -29,10 +35,6 @@ const EVENT_TYPES = [
 // ─────────────────────────────────────────────
 // Production QR Attendance Component
 // ─────────────────────────────────────────────
-const getLocalDateString = (d = new Date()) => {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
-
 export default function QrAttendance() {
     const navigate = useNavigate();
     const { triggerAutoSync } = useAutoSync();
@@ -40,7 +42,7 @@ export default function QrAttendance() {
     // Session Config State
     const [stage, setStage] = useState(STAGE.CONFIG);
     const [eventType, setEventType] = useState(null); // 'liturgy' | 'service' | 'tasbeha'
-    const [selectedDate, setSelectedDate] = useState(() => getLocalDateString());
+    const [selectedDate, setSelectedDate] = useState(() => formatLocalDate());
 
     // ─── Save State ───
     const [isSaving, setIsSaving] = useState(false);
@@ -51,6 +53,8 @@ export default function QrAttendance() {
 
     // ─── Derived ───
     const activeEventConfig = useMemo(() => EVENT_TYPES.find(e => e.id === eventType), [eventType]);
+    const weekRange = useMemo(() => getServiceWeekRange(selectedDate), [selectedDate]);
+    const isThursdayTasbeha = eventType === 'tasbeha' && isThursday(selectedDate);
     const canProceed = eventType && selectedDate;
 
     // ─── Stage transitions ───
@@ -79,12 +83,14 @@ export default function QrAttendance() {
         setIsSaving(true);
 
         try {
-            const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
+            const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
             const isPrivilegedKey = ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(currentSyncKey);
             const now = new Date().toISOString();
             const type = eventType; // 'liturgy' | 'service' | 'tasbeha'
             const sessionId = type;
             const date = selectedDate;
+            const serviceWeekId = getServiceWeekFriday(date);
+            const saveWeekRange = getServiceWeekRange(date);
 
             // Resolve every scanned ID through `mergedIntoCode` / `aliasIds` defensively
             const resolvedIdsSet = new Set();
@@ -99,11 +105,15 @@ export default function QrAttendance() {
             }
             const childIds = Array.from(resolvedIdsSet);
 
-            // Fetch existing attendance for this date+session
-            const existingRecords = await db.attendance
-                .where('date').equals(date)
+            // Fetch existing attendance across the full Service Week (Thu..Wed) to guard against double streak increments
+            const weekRecords = await db.attendance
+                .where('date')
+                .between(saveWeekRange.startDate, saveWeekRange.endDate, true, true)
                 .toArray();
-            const existingActive = existingRecords.filter(r => !r.isDeleted && !r.deleted);
+            const weekActive = weekRecords.filter(
+                r => !r.isDeleted && !r.deleted && r.type !== 'visitation' && r.sessionId !== 'visitation'
+            );
+            const existingActive = weekActive.filter(r => r.date === date);
             const existingByChildForSession = new Map();
             for (const r of existingActive) {
                 if (String(r.sessionId || r.sessionKey || r.type) === sessionId) {
@@ -141,11 +151,12 @@ export default function QrAttendance() {
 
                     const existingRow = existingByChildForSession.get(String(childId));
                     if (existingRow) {
-                        // Overwrite absent/excused -> present cleanly!
+                        // Overwrite absent/excused -> present cleanly (keeps date untouched, adds additive serviceWeekId)
                         await db.attendance.update(existingRow.id, {
                             status: 'present',
                             sessionId,
                             sessionKey: sessionId,
+                            serviceWeekId: existingRow.serviceWeekId || serviceWeekId,
                             syncKey: syncKeyToUse,
                             isDirty: true,
                             isDeleted: false,
@@ -154,6 +165,7 @@ export default function QrAttendance() {
                     } else {
                         await db.attendance.add({
                             date,
+                            serviceWeekId,
                             childId,
                             type,
                             sessionId,
@@ -173,10 +185,12 @@ export default function QrAttendance() {
                         if (!child[field] || date >= child[field]) {
                             updates[field] = date;
                         }
-                        const childPresentToday = existingActive.filter(
-                            r => String(r.childId) === String(childId) && (!r.status || r.status === 'present')
-                        );
-                        if (childPresentToday.length === 0) {
+                        const childPresentThisWeek = weekActive.filter(r => {
+                            if (String(r.childId) !== String(childId)) return false;
+                            const st = String(r.status || 'present').trim().toLowerCase();
+                            return st !== 'absent' && st !== 'excused' && st !== 'unmarked' && r.present !== false && r.attended !== false;
+                        });
+                        if (childPresentThisWeek.length === 0) {
                             updates.streak = (child.streak || 0) + 1;
                         }
                         await db.children.update(childId, updates);
@@ -216,7 +230,7 @@ export default function QrAttendance() {
         if (wasSuccess) {
             scanner.clearAll();
             setEventType(null);
-            setSelectedDate(getLocalDateString());
+            setSelectedDate(formatLocalDate());
             setStage(STAGE.CONFIG);
         }
     }, [saveResult, scanner]);
@@ -308,7 +322,7 @@ export default function QrAttendance() {
                                                 <Icon size={24} className={isSelected ? 'text-white' : evt.text} />
                                             </div>
                                             <p className={`text-sm font-black ${isSelected ? 'text-white' : 'text-slate-300'}`}>
-                                                {evt.emoji} {evt.label}
+                                                {evt.label}
                                             </p>
                                             {isSelected && (
                                                 <div className="absolute top-2.5 left-2.5 w-6 h-6 rounded-full bg-white/20 flex items-center justify-center">
@@ -336,6 +350,16 @@ export default function QrAttendance() {
                                 />
                             </div>
                         </div>
+
+                        {/* Thursday Evening Tasbeha Carryover Banner */}
+                        {isThursdayTasbeha && (
+                            <div className="mt-4 rounded-2xl px-4 py-3 border border-amber-400/35 bg-gradient-to-l from-[#1B2A59]/90 to-[#3B2A14]/70 text-amber-100 flex items-center gap-2.5 shadow-sm">
+                                <Calendar size={16} className="text-amber-300 shrink-0" />
+                                <p className="text-xs font-black leading-relaxed">
+                                    تسبحة الخميس — تُحتسب تلقائياً ضمن أسبوع جمعة {weekRange.fridayDate}
+                                </p>
+                            </div>
+                        )}
 
                         {/* Proceed Button */}
                         <button

@@ -1,6 +1,7 @@
 import { db } from './database';
 import { firestore } from './firebase';
-import { collection, collectionGroup, getDocs, doc, setDoc, deleteDoc, getDoc, getDocFromServer } from 'firebase/firestore';
+import { collection, collectionGroup, getDocs, getDocsFromServer, doc, setDoc, deleteDoc, getDoc, getDocFromServer, writeBatch } from 'firebase/firestore';
+import { setSyncState, getSyncState } from './syncState';
 
 // استدعاء دوال التشفير وفك التشفير اللي عملناهم
 import { encryptData, decryptData } from '../encryption';
@@ -18,11 +19,20 @@ import {
 import { isValidProfilePic, resolveProtectedProfilePic } from '../utils/imageUtils';
 import { upgradeDataUriToCloudinary } from '../utils/cloudinary';
 import { extractConfiguredSyncKeySet } from '../utils/activeChildrenFilter';
+import {
+    mergeChildRecordsPreservingPhoto,
+    areChildNamesClearlyDifferent,
+    isSystemOrAccidentalDelete,
+    resolveCrossClassDuplicatesCore
+} from '../utils/syncCore';
+
+export { mergeChildRecordsPreservingPhoto, isSystemOrAccidentalDelete };
 
 // Global sync mutex promise locks to guarantee single execution
 let activeSyncPromise = null;
 let activeReconcilePromise = null;
 let activeRestorePromise = null;
+let activeDirtyPushPromise = null;
 
 // Safety timeout for every lock: the UI (جاري التحديث / جاري المزامنة) can NEVER hang longer than this.
 const LOCK_SAFETY_TIMEOUT_MS = 12000;
@@ -110,66 +120,37 @@ export function getCurrentServantModificationName() {
 }
 
 /**
- * Merges two child records (primary taking precedence over secondary),
- * strictly protecting `profilePic` so a partial update or empty photo NEVER wipes an existing photo
- * unless `photoExplicitlyRemoved === true`. Also preserves attendance summary dates if missing on primary.
+ * Looks up a local child record in Dexie by string ID, falling back to numeric ID
+ * when rawId consists solely of digits (legacy autoincrement IDs).
  *
- * @param {Object} primary - Newer or winning record
- * @param {Object} secondary - Older or existing record
- * @returns {Object} Merged child object
+ * @param {string|number} rawId
+ * @returns {Promise<Object|null>}
  */
-export function mergeChildRecordsPreservingPhoto(primary, secondary) {
-    if (!primary && !secondary) return {};
-    if (!secondary) return { ...primary };
-    if (!primary) return { ...secondary };
+export async function getLocalChildById(rawId) {
+    if (rawId === null || rawId === undefined || rawId === '') return null;
+    const strId = String(rawId).trim();
+    if (!strId) return null;
 
-    const protectedPic = resolveProtectedProfilePic(primary, secondary);
-
-    const pickLaterDateStr = (d1, d2) => {
-        if (!d1) return d2 || null;
-        if (!d2) return d1 || null;
-        return String(d1) >= String(d2) ? d1 : d2;
-    };
-
-    return {
-        ...secondary,
-        ...primary,
-        profilePic: protectedPic,
-        photoExplicitlyRemoved: primary.photoExplicitlyRemoved === true ? true : false,
-        fatherPhone: primary.fatherPhone || secondary.fatherPhone || '',
-        motherPhone: primary.motherPhone || secondary.motherPhone || '',
-        childPhone: primary.childPhone || secondary.childPhone || '',
-        phone: primary.phone || secondary.phone || '',
-        whatsapp: primary.whatsapp || secondary.whatsapp || '',
-        address: primary.address || secondary.address || '',
-        birthDate: primary.birthDate || secondary.birthDate || '',
-        schoolGrade: primary.schoolGrade || secondary.schoolGrade || '',
-        notes: primary.notes || secondary.notes || '',
-        last_liturgy: pickLaterDateStr(primary.last_liturgy, secondary.last_liturgy),
-        last_service: pickLaterDateStr(primary.last_service, secondary.last_service),
-        last_tasbeha: pickLaterDateStr(primary.last_tasbeha, secondary.last_tasbeha),
-        last_visited: pickLaterDateStr(primary.last_visited, secondary.last_visited),
-        streak: Math.max(Number(primary.streak) || 0, Number(secondary.streak) || 0)
-    };
+    let record = await db.children.get(strId);
+    if (!record && /^\d+$/.test(strId)) {
+        record = await db.children.get(Number(strId));
+    }
+    return record || null;
 }
 
 /**
- * Checks whether a deletion tombstone was created automatically by system reconciliation
- * rather than explicitly by a named servant.
- *
- * @param {Object} child
- * @returns {boolean}
+ * Fetches a Firestore collection/query preferring server reads when `forceServer` is true and online,
+ * with a safe fallback to `getDocs` if the server fetch fails or the device is offline.
  */
-export function isSystemOrAccidentalDelete(child) {
-    if (!child) return false;
-    const by = String(child.deletedBy || '').trim();
-    if (!by) return true;
-    return (
-        by.includes('تلقائي') ||
-        by.includes('SYSTEM') ||
-        by.includes('Reconciliation') ||
-        by.includes('نقل إلى فصل آخر')
-    );
+async function fetchDocsSmart(queryOrColRef, forceServer = false) {
+    if (forceServer && typeof navigator !== 'undefined' && navigator.onLine) {
+        try {
+            return await getDocsFromServer(queryOrColRef);
+        } catch (err) {
+            console.warn('[Sync] getDocsFromServer fallback to getDocs:', err?.message);
+        }
+    }
+    return await getDocs(queryOrColRef);
 }
 
 /**
@@ -264,6 +245,7 @@ export const processCloudDoc = (docSnap) => {
             data.updatedAt = rawData.updatedAt;
         }
         data._docId = docSnap.id;
+        data._firestoreDocId = docSnap.id;
         const parentSyncKey = docSnap.ref?.parent?.parent?.id;
         if (parentSyncKey) {
             data._collectionSyncKey = parentSyncKey;
@@ -278,6 +260,10 @@ export const processCloudDoc = (docSnap) => {
  */
 export const buildCloudChildDocument = (childObj) => {
     const cleaned = cleanData(childObj);
+    delete cleaned._rawId;
+    delete cleaned._docId;
+    delete cleaned._collectionSyncKey;
+    delete cleaned._firestoreDocId;
     const isDel = Boolean(cleaned.isDeleted || cleaned.deleted);
     cleaned.isDeleted = isDel;
     cleaned.deleted = isDel;
@@ -492,10 +478,13 @@ export async function deduplicateCloudChildrenForClass(syncKey, rawCloudChildren
                 }
 
                 if (matchedWinnerId) {
-                    const newAttDocId = `${attData.date}_${matchedWinnerId}_${attData.type}`;
+                    const sessionToken = String(attData.sessionId || attData.sessionKey || attData.type);
+                    const newAttDocId = `${attData.date}_${matchedWinnerId}_${sessionToken}`;
                     const updatedAtt = {
                         ...attData,
                         childId: matchedWinnerId,
+                        sessionId: sessionToken,
+                        sessionKey: sessionToken,
                         syncKey: classKey,
                         isDirty: false,
                         isDeleted: false,
@@ -591,140 +580,24 @@ export async function resolveCrossClassDuplicatesAcrossCloud(classDocsBySyncKey,
     // EMERGENCY SAFETY: by default this only computes which class is authoritative (read-only).
     // It writes tombstones to Firestore ONLY when an admin explicitly passes `writeToCloud: true`.
     const writeToCloud = options?.writeToCloud === true;
-    const copiesByChildId = new Map(); // cleanId -> Array<{ syncKey, docData }>
-
-    for (const [syncKey, docsList] of classDocsBySyncKey.entries()) {
-        for (const rawDoc of (docsList || [])) {
-            if (!rawDoc || rawDoc.id === '_placeholder' || rawDoc.isPlaceholder) continue;
-            const cleanId = String(ensureCleanChildId(rawDoc.id, rawDoc.gender));
-            if (!copiesByChildId.has(cleanId)) {
-                copiesByChildId.set(cleanId, []);
-            }
-            copiesByChildId.get(cleanId).push({
-                syncKey: String(syncKey),
-                docData: { ...rawDoc, id: cleanId }
-            });
-        }
-    }
-
-    const authoritativeClassByChildId = new Map();
-    const resolvedClassDocsMap = new Map();
-    for (const syncKey of classDocsBySyncKey.keys()) {
-        resolvedClassDocsMap.set(String(syncKey), []);
-    }
-
-    let crossClassResolvedCount = 0;
-    const now = Date.now();
-
-    for (const [childId, entries] of copiesByChildId.entries()) {
-        if (entries.length === 1) {
-            const single = entries[0];
-            // If this single copy was not deleted, record its authoritative class
-            if (!single.docData.isDeleted) {
-                authoritativeClassByChildId.set(childId, single.syncKey);
-            }
-            resolvedClassDocsMap.get(single.syncKey)?.push(single.docData);
-            continue;
-        }
-
-        // Multiple copies across different classes (or same class)!
-        // Sort deterministically:
-        // 1. Prefer active (!isDeleted) where movedTo does not point elsewhere
-        // 2. If one copy has movedTo pointing to another class in entries, prefer that target class
-        // 3. Compare updatedAt timestamps (newest wins)
-        const pointedTargets = new Set(
-            entries
-                .map(e => e.docData.movedTo)
-                .filter(Boolean)
-                .map(String)
-        );
-
-        const sorted = [...entries].sort((a, b) => {
-            const aActive = !a.docData.isDeleted && (!a.docData.movedTo || a.docData.movedTo === a.syncKey);
-            const bActive = !b.docData.isDeleted && (!b.docData.movedTo || b.docData.movedTo === b.syncKey);
-            if (aActive !== bActive) return aActive ? -1 : 1;
-
-            const aIsPointedTarget = pointedTargets.has(a.syncKey) && !a.docData.isDeleted;
-            const bIsPointedTarget = pointedTargets.has(b.syncKey) && !b.docData.isDeleted;
-            if (aIsPointedTarget !== bIsPointedTarget) return aIsPointedTarget ? -1 : 1;
-
-            const aTime = parseTimestampMs(a.docData.updatedAt);
-            const bTime = parseTimestampMs(b.docData.updatedAt);
-            if (aTime !== bTime) return bTime - aTime;
-
-            return String(b.syncKey).localeCompare(String(a.syncKey));
-        });
-
-        const winnerEntry = sorted[0];
-        const winnerSyncKey = winnerEntry.syncKey;
-        let mergedWinnerDoc = {
-            ...winnerEntry.docData,
-            id: childId,
-            syncKey: winnerSyncKey
-        };
-
-        // Merge any non-empty profilePic and fields from older copies so photo is NEVER lost
-        for (let i = 1; i < sorted.length; i++) {
-            mergedWinnerDoc = mergeChildRecordsPreservingPhoto(mergedWinnerDoc, sorted[i].docData);
-        }
-        mergedWinnerDoc.syncKey = winnerSyncKey;
-
-        if (!mergedWinnerDoc.isDeleted) {
-            authoritativeClassByChildId.set(childId, winnerSyncKey);
-        }
-
-        resolvedClassDocsMap.get(winnerSyncKey)?.push(mergedWinnerDoc);
-
-        // Tombstone any active ghost copies in other classes so the child never exists as active in two classes
-        for (let i = 1; i < sorted.length; i++) {
-            const staleEntry = sorted[i];
-            if (staleEntry.syncKey === winnerSyncKey) continue;
-
-            if (!staleEntry.docData.isDeleted || staleEntry.docData.movedTo !== winnerSyncKey) {
-                crossClassResolvedCount++;
-                const tombstoneDoc = {
-                    ...staleEntry.docData,
-                    id: childId,
-                    syncKey: staleEntry.syncKey,
-                    isDeleted: true,
-                    movedTo: winnerSyncKey,
-                    deletedAt: now,
-                    deletedBy: 'نقل إلى فصل آخر',
-                    updatedAt: now
-                };
-
-                if (writeToCloud && navigator.onLine) {
-                    try {
-                        const staleRef = doc(firestore, 'Osras', staleEntry.syncKey, 'children', childId);
-                        const { _rawId, _docId, _collectionSyncKey, ...cleanTombstone } = tombstoneDoc;
-                        await setDoc(staleRef, buildCloudChildDocument(cleanTombstone), { merge: true });
-                    } catch (err) {
-                        console.warn(` Failed to tombstone stale cross-class copy of ${childId} in ${staleEntry.syncKey}:`, err?.message);
-                    }
-                }
-            }
-        }
-
-        // If winner was enriched with a recovered profilePic from a stale copy, persist it to winner class
-        if (
-            writeToCloud &&
-            navigator.onLine &&
-            isValidProfilePic(mergedWinnerDoc.profilePic) &&
-            !isValidProfilePic(winnerEntry.docData.profilePic)
-        ) {
+    const result = await resolveCrossClassDuplicatesCore(classDocsBySyncKey, {
+        writeToCloud: writeToCloud && typeof navigator !== 'undefined' && navigator.onLine,
+        onWriteCloudDoc: async (targetSyncKey, childId, docObj) => {
             try {
-                const winnerRef = doc(firestore, 'Osras', winnerSyncKey, 'children', childId);
-                const { _rawId, _docId, _collectionSyncKey, ...cleanWinner } = mergedWinnerDoc;
-                await setDoc(winnerRef, buildCloudChildDocument(cleanWinner), { merge: true });
-            } catch (_) {}
+                const targetRef = doc(firestore, 'Osras', targetSyncKey, 'children', childId);
+                const { _rawId, _docId, _collectionSyncKey, ...cleanPayload } = docObj;
+                await setDoc(targetRef, buildCloudChildDocument(cleanPayload), { merge: true });
+            } catch (err) {
+                console.warn(` Failed to persist cross-class doc for ${childId} in ${targetSyncKey}:`, err?.message);
+            }
         }
+    });
+
+    if (result.crossClassResolvedCount > 0) {
+        console.log(` [Cross-Class Dedup] Tombstoned ${result.crossClassResolvedCount} stale cross-class ghost copies.`);
     }
 
-    if (crossClassResolvedCount > 0) {
-        console.log(` [Cross-Class Dedup] Tombstoned ${crossClassResolvedCount} stale cross-class ghost copies.`);
-    }
-
-    return { resolvedClassDocsMap, authoritativeClassByChildId, crossClassResolvedCount };
+    return result;
 }
 
 /**
@@ -810,7 +683,7 @@ export async function reconcileClassChildren(
             }
         }
 
-        const existingLocal = await db.children.get(canonicalId);
+        const existingLocal = await getLocalChildById(canonicalId);
 
         // Additional cross-class guard for single-class or sequential sync:
         // If local Dexie already has this child in a DIFFERENT class with a newer timestamp (or movedTo pointing there),
@@ -822,7 +695,7 @@ export async function reconcileClassChildren(
                 existingLocal.isDirty ||
                 cloudChild.movedTo === existingLocal.syncKey ||
                 (cloudChild.isDeleted && !existingLocal.isDeleted && localTime >= cloudTime) ||
-                localTime > cloudTime
+                localTime >= cloudTime
             ) {
                 continue;
             }
@@ -844,6 +717,7 @@ export async function reconcileClassChildren(
                     id: canonicalId,
                     syncKey: targetClassKey,
                     isDeleted: true,
+                    deleted: true,
                     deletedAt: cloudChild.deletedAt || existingLocal.deletedAt || now,
                     deletedBy: cloudChild.deletedBy || existingLocal.deletedBy || '',
                     movedTo: cloudChild.movedTo || existingLocal.movedTo || null,
@@ -859,6 +733,7 @@ export async function reconcileClassChildren(
                     id: canonicalId,
                     syncKey: targetClassKey,
                     isDeleted: true,
+                    deleted: true,
                     isDirty: false
                 });
             }
@@ -867,7 +742,17 @@ export async function reconcileClassChildren(
 
         // Cloud record is active (!cloudChild.isDeleted):
         if (!existingLocal) {
-            await db.children.put(cloudChild);
+            await db.children.put({
+                ...cloudChild,
+                id: canonicalId,
+                syncKey: targetClassKey,
+                deleted: false,
+                isDeleted: false,
+                mergedIntoCode: null,
+                mergedInto: null,
+                photoExplicitlyRemoved: isValidProfilePic(cloudChild.profilePic) ? false : Boolean(cloudChild.photoExplicitlyRemoved),
+                isDirty: false
+            });
             added++;
         } else {
             // CRITICAL (Part 4.2): NEVER resurrect a record where local `isDeleted === true`
@@ -877,29 +762,33 @@ export async function reconcileClassChildren(
                 const localDeletedAt = Math.max(parseTimestampMs(existingLocal.deletedAt), parseTimestampMs(existingLocal.updatedAt));
                 if (cloudRestoredAt > localDeletedAt || isSystemOrAccidentalDelete(existingLocal)) {
                     // Cloud is active and the local deletion was either explicitly reverted on cloud OR was an
-                    // automatic/system deletion (no servant name) → the ACTIVE cloud record wins. Never propagate
+                    // automatic/system deletion (no servant name) -> the ACTIVE cloud record wins. Never propagate
                     // an automatic local deletion to the cloud.
                     const mergedRestored = mergeChildRecordsPreservingPhoto(cloudChild, existingLocal);
                     await db.children.put({
                         ...mergedRestored,
                         id: canonicalId,
                         syncKey: targetClassKey,
+                        deleted: false,
                         isDeleted: false,
                         deletedAt: null,
                         deletedBy: null,
                         movedTo: null,
                         mergedInto: null,
+                        mergedIntoCode: null,
                         archiveReason: null,
+                        photoExplicitlyRemoved: isValidProfilePic(mergedRestored.profilePic) ? false : Boolean(mergedRestored.photoExplicitlyRemoved),
                         isDirty: false
                     });
                     updated++;
-                } else if (navigator.onLine) {
-                    // A named servant deleted this child on this device → push that explicit deletion to cloud.
+                } else if (navigator.onLine && (existingLocal.isDirty === true || existingLocal.isDirty === 1)) {
+                    // Only push an explicit dirty local deletion to cloud; NEVER silently push a non-dirty local tombstone over an active cloud doc.
                     try {
                         const tombstonePayload = {
                             ...mergeChildRecordsPreservingPhoto(existingLocal, cloudChild),
                             id: canonicalId,
                             syncKey: targetClassKey,
+                            deleted: true,
                             isDeleted: true,
                             deletedAt: existingLocal.deletedAt || now,
                             deletedBy: existingLocal.deletedBy || getCurrentServantModificationName(),
@@ -917,18 +806,39 @@ export async function reconcileClassChildren(
                 continue;
             }
 
-            // Both cloud and local are active: merge while ALWAYS protecting `profilePic`
+            // Both cloud and local are active: protect newer local records & always protect `profilePic`
             const localTime = parseTimestampMs(existingLocal.updatedAt);
             const cloudTime = parseTimestampMs(cloudChild.updatedAt);
 
-            if (!existingLocal.isDirty || pushedChildrenIds.has(canonicalId) || cloudTime >= localTime) {
+            if (cloudTime < localTime) {
+                // NEVER let a stale cloud snapshot overwrite a newer existingLocal (even if !isDirty or in pushedChildrenIds).
+                // Preserve existingLocal as primary and only backfill profilePic if local lacks one and did not explicitly remove it.
+                if (
+                    !isValidProfilePic(existingLocal.profilePic) &&
+                    isValidProfilePic(cloudChild.profilePic) &&
+                    existingLocal.photoExplicitlyRemoved !== true
+                ) {
+                    await db.children.update(existingLocal.id, {
+                        profilePic: resolveProtectedProfilePic(existingLocal, cloudChild),
+                        photoExplicitlyRemoved: false
+                    });
+                }
+            } else if (!existingLocal.isDirty || pushedChildrenIds.has(canonicalId)) {
                 const merged = mergeChildRecordsPreservingPhoto(cloudChild, existingLocal);
                 const finalRecord = {
                     ...merged,
                     id: canonicalId,
                     syncKey: targetClassKey,
                     isDirty: false,
-                    isDeleted: false
+                    deleted: false,
+                    isDeleted: false,
+                    deletedAt: null,
+                    deletedBy: null,
+                    movedTo: null,
+                    archiveReason: null,
+                    mergedIntoCode: null,
+                    mergedInto: null,
+                    photoExplicitlyRemoved: isValidProfilePic(merged.profilePic) ? false : Boolean(merged.photoExplicitlyRemoved)
                 };
                 await db.children.put(finalRecord);
 
@@ -949,10 +859,15 @@ export async function reconcileClassChildren(
                 }
                 updated++;
             } else {
-                // Local is dirty and newer than cloud: still protect local photo if local photo is empty and cloud has one
-                if (!isValidProfilePic(existingLocal.profilePic) && isValidProfilePic(cloudChild.profilePic) && existingLocal.photoExplicitlyRemoved !== true) {
-                    await db.children.update(canonicalId, {
-                        profilePic: cloudChild.profilePic.trim()
+                // Local is dirty and not yet pushed: preserve local edits and backfill missing photo if available
+                if (
+                    !isValidProfilePic(existingLocal.profilePic) &&
+                    isValidProfilePic(cloudChild.profilePic) &&
+                    existingLocal.photoExplicitlyRemoved !== true
+                ) {
+                    await db.children.update(existingLocal.id, {
+                        profilePic: resolveProtectedProfilePic(existingLocal, cloudChild),
+                        photoExplicitlyRemoved: false
                     });
                 }
             }
@@ -995,7 +910,7 @@ export async function reconcileClassChildren(
  * @param {string} fallbackSyncKey - Used ONLY if `child.syncKey` is completely empty
  * @returns {Promise<{ pushed: boolean, cleanId: string, targetKey: string }>}
  */
-async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
+export async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
     const now = Date.now();
     const rawSyncKey = child.syncKey || fallbackSyncKey;
     const targetKey = normalizeToValidSyncKey(rawSyncKey, null, fallbackSyncKey);
@@ -1015,8 +930,21 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
         }
     } catch (_) {}
 
+    // Identity collision guard: never overwrite another active student who shares an ID
+    if (
+        !child.isDeleted &&
+        !child.deleted &&
+        existingCloudData &&
+        !existingCloudData.isDeleted &&
+        !existingCloudData.deleted &&
+        areChildNamesClearlyDifferent(existingCloudData.name, child.name)
+    ) {
+        console.warn(`[Sync] Preventing ID collision overwrite for ${cleanId} in ${targetKey}: local="${child.name}" vs cloud="${existingCloudData.name}"`);
+        return { pushed: false, collision: true, cleanId, targetKey };
+    }
+
     let protectedPic = resolveProtectedProfilePic(child, existingCloudData);
-    if (!child.isDeleted && protectedPic && protectedPic.startsWith('data:image/')) {
+    if (!child.isDeleted && !child.deleted && protectedPic && protectedPic.startsWith('data:image/')) {
         const upgraded = await upgradeDataUriToCloudinary(protectedPic);
         if (upgraded.upgraded && upgraded.url) {
             protectedPic = upgraded.url;
@@ -1025,13 +953,14 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
     const updatedTimestamp = parseTimestampMs(child.updatedAt) || now;
 
     // 1. Handle Soft Deletion Tombstone (Part 4.2)
-    if (child.isDeleted) {
+    if (child.isDeleted || child.deleted) {
         const tombstoneRecord = {
             ...(existingCloudData || {}),
             ...child,
             id: cleanId,
             syncKey: targetKey,
             profilePic: protectedPic,
+            deleted: true,
             isDeleted: true,
             deletedAt: child.deletedAt || updatedTimestamp,
             deletedBy: child.deletedBy || getCurrentServantModificationName(),
@@ -1040,35 +969,15 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
         };
         const { _rawId, _docId, _collectionSyncKey, ...cleanTombstone } = tombstoneRecord;
         await setDoc(docRef, buildCloudChildDocument(cleanTombstone), { merge: true });
-        await db.children.put(cleanTombstone);
+        await db.children.put({ ...cleanTombstone, _firestoreDocId: cleanId });
         return { pushed: true, cleanId, targetKey };
     }
 
-    // 2. Handle Atomic Move from `oldSyncKey` to `targetKey` (Part 2.2)
-    const oldSyncKey = child.oldSyncKey ? normalizeToValidSyncKey(child.oldSyncKey) : '';
-    if (oldSyncKey && oldSyncKey !== targetKey && oldSyncKey !== 'MASTER_ACCESS' && oldSyncKey !== 'ADMIN_MODE' && oldSyncKey !== 'STAGE_ADMIN') {
-        try {
-            const oldDocRef = doc(firestore, 'Osras', oldSyncKey, 'children', cleanId);
-            const oldTombstone = {
-                ...child,
-                id: cleanId,
-                syncKey: oldSyncKey,
-                profilePic: protectedPic,
-                isDeleted: true,
-                movedTo: targetKey,
-                deletedAt: updatedTimestamp,
-                deletedBy: 'نقل إلى فصل آخر',
-                updatedAt: updatedTimestamp,
-                isDirty: false
-            };
-            const { _rawId, _docId, _collectionSyncKey, oldSyncKey: _o, ...cleanOldTombstone } = oldTombstone;
-            await setDoc(oldDocRef, buildCloudChildDocument(cleanOldTombstone), { merge: true });
-        } catch (moveErr) {
-            console.warn(` Failed to write move tombstone in old class ${oldSyncKey}:`, moveErr?.message);
-        }
-    }
+    // 2. Prepare Active Child Record strictly for `Osras/${targetKey}/children/${cleanId}`
+    const resolvedPhotoExplicitlyRemoved = isValidProfilePic(protectedPic)
+        ? false
+        : Boolean(child.photoExplicitlyRemoved);
 
-    // 3. Push Active Child Record strictly to `Osras/${targetKey}/children/${cleanId}`
     const activeRecord = {
         ...(existingCloudData || {}),
         ...child,
@@ -1077,23 +986,76 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
         oldSyncKey: null,
         movedTo: null,
         profilePic: protectedPic,
+        photoExplicitlyRemoved: resolvedPhotoExplicitlyRemoved,
         isDirty: false,
+        deleted: false,
         isDeleted: false,
+        mergedIntoCode: null,
+        mergedInto: null,
+        archiveReason: null,
         deletedAt: null,
         deletedBy: null,
         updatedAt: updatedTimestamp
     };
     const { _rawId, _docId, _collectionSyncKey, ...cleanActive } = activeRecord;
+    const cloudDocPayload = buildCloudChildDocument(cleanActive);
 
-    await setDoc(docRef, buildCloudChildDocument(cleanActive), { merge: true });
+    // 3. Handle Atomic Move from `oldSyncKey` to `targetKey` using writeBatch so destination active doc
+    //    and source tombstone commit atomically!
+    const oldSyncKey = child.oldSyncKey ? normalizeToValidSyncKey(child.oldSyncKey) : '';
+    const isCrossClassMove = Boolean(
+        oldSyncKey &&
+        oldSyncKey !== targetKey &&
+        oldSyncKey !== 'MASTER_ACCESS' &&
+        oldSyncKey !== 'ADMIN_MODE' &&
+        oldSyncKey !== 'STAGE_ADMIN'
+    );
 
-    if (cleanId !== String(child.id)) {
-        try {
-            await deleteDoc(doc(firestore, 'Osras', targetKey, 'children', String(child.id)));
-        } catch (_) {}
-        await db.children.delete(child.id);
+    if (isCrossClassMove) {
+        const oldDocRef = doc(firestore, 'Osras', oldSyncKey, 'children', cleanId);
+        const oldTombstone = {
+            ...child,
+            id: cleanId,
+            syncKey: oldSyncKey,
+            profilePic: protectedPic,
+            deleted: true,
+            isDeleted: true,
+            movedTo: targetKey,
+            deletedAt: updatedTimestamp,
+            deletedBy: 'نقل إلى فصل آخر',
+            updatedAt: updatedTimestamp,
+            isDirty: false
+        };
+        const { _rawId: _or, _docId: _od, _collectionSyncKey: _oc, oldSyncKey: _o, ...cleanOldTombstone } = oldTombstone;
+
+        const batch = writeBatch(firestore);
+        batch.set(docRef, cloudDocPayload, { merge: true });
+        batch.set(oldDocRef, buildCloudChildDocument(cleanOldTombstone), { merge: true });
+        await batch.commit();
+    } else {
+        await setDoc(docRef, cloudDocPayload, { merge: true });
     }
-    await db.children.put(cleanActive);
+
+    // 4. Clean up stale alias docs in targetKey if previous Firestore doc ID differed from cleanId
+    const aliasDocIds = new Set();
+    if (cleanId !== String(child.id)) {
+        aliasDocIds.add(String(child.id));
+    }
+    if (child._firestoreDocId && String(child._firestoreDocId) !== cleanId) {
+        aliasDocIds.add(String(child._firestoreDocId));
+    }
+    for (const aliasId of aliasDocIds) {
+        try {
+            await deleteDoc(doc(firestore, 'Osras', targetKey, 'children', aliasId));
+        } catch (_) {}
+    }
+
+    if (cleanId !== String(child.id) || typeof child.id === 'number') {
+        try {
+            await db.children.delete(child.id);
+        } catch (_) {}
+    }
+    await db.children.put({ ...cleanActive, _firestoreDocId: cleanId });
 
     return { pushed: true, cleanId, targetKey };
 }
@@ -1112,7 +1074,7 @@ async function pushSingleDirtyChildToCloud(child, fallbackSyncKey = '') {
  */
 export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates = {}, servantName = '') {
     if (!childId || !newSyncKey) return null;
-    const existing = await db.children.get(String(childId));
+    const existing = await getLocalChildById(childId);
     if (!existing) return null;
 
     const targetSyncKey = normalizeToValidSyncKey(newSyncKey, null, newSyncKey);
@@ -1122,6 +1084,9 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
     const cleanId = String(ensureCleanChildId(existing.id, extraUpdates.gender || existing.gender));
 
     const protectedPic = resolveProtectedProfilePic(extraUpdates, existing);
+    const resolvedPhotoExplicitlyRemoved = isValidProfilePic(protectedPic)
+        ? false
+        : Boolean(extraUpdates.photoExplicitlyRemoved ?? existing.photoExplicitlyRemoved);
 
     const updatedChild = {
         ...existing,
@@ -1131,7 +1096,12 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
         oldSyncKey: oldSyncKey && oldSyncKey !== targetSyncKey ? oldSyncKey : null,
         movedTo: null,
         profilePic: protectedPic,
+        photoExplicitlyRemoved: resolvedPhotoExplicitlyRemoved,
+        deleted: false,
         isDeleted: false,
+        mergedIntoCode: null,
+        mergedInto: null,
+        archiveReason: null,
         deletedAt: null,
         deletedBy: null,
         lastModifiedBy: modifier,
@@ -1139,6 +1109,9 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
         isDirty: true
     };
 
+    if (existing.id !== cleanId) {
+        try { await db.children.delete(existing.id); } catch (_) {}
+    }
     await db.children.put(updatedChild);
 
     // Update local attendance & grades syncKey
@@ -1153,12 +1126,14 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
         }
     } catch (_) {}
 
+    let pushedOk = false;
     if (navigator.onLine) {
         try {
-            await pushSingleDirtyChildToCloud(updatedChild, targetSyncKey);
+            const pushRes = await pushSingleDirtyChildToCloud(updatedChild, targetSyncKey);
+            pushedOk = Boolean(pushRes?.pushed);
 
             // Migrate attendance docs in Firestore from oldSyncKey to targetSyncKey
-            if (oldSyncKey && oldSyncKey !== targetSyncKey) {
+            if (pushedOk && oldSyncKey && oldSyncKey !== targetSyncKey) {
                 const oldAttCol = collection(firestore, 'Osras', oldSyncKey, 'attendance');
                 const oldAttSnap = await getDocs(oldAttCol);
                 for (const aDoc of (oldAttSnap.docs || [])) {
@@ -1182,7 +1157,7 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
         window.dispatchEvent(new CustomEvent('children-updated'));
     }
 
-    return updatedChild;
+    return { ...updatedChild, isDirty: !pushedOk };
 }
 
 /**
@@ -1196,7 +1171,7 @@ export async function moveChildBetweenClasses(childId, newSyncKey, extraUpdates 
  */
 export async function softDeleteChildWithSync(childId, servantName = '') {
     if (!childId) return false;
-    const existing = await db.children.get(String(childId));
+    const existing = await getLocalChildById(childId);
     if (!existing) return false;
 
     const now = Date.now();
@@ -1206,10 +1181,13 @@ export async function softDeleteChildWithSync(childId, servantName = '') {
         null,
         typeof localStorage !== 'undefined' ? localStorage.getItem('currentSyncKey') || '' : ''
     );
+    const cleanId = String(existing.id);
 
     const tombstoneLocal = {
         ...existing,
+        id: cleanId,
         syncKey: targetSyncKey || existing.syncKey,
+        deleted: true,
         isDeleted: true,
         deletedAt: now,
         deletedBy: modifier,
@@ -1218,6 +1196,9 @@ export async function softDeleteChildWithSync(childId, servantName = '') {
         isDirty: true
     };
 
+    if (existing.id !== cleanId) {
+        try { await db.children.delete(existing.id); } catch (_) {}
+    }
     await db.children.put(tombstoneLocal);
 
     if (typeof window !== 'undefined') {
@@ -1247,7 +1228,7 @@ export async function softDeleteChildWithSync(childId, servantName = '') {
  */
 export async function saveAndSyncChildEdit(childId, updatedFields = {}, servantName = '') {
     if (!childId) return null;
-    const existing = await db.children.get(String(childId));
+    const existing = await getLocalChildById(childId);
     if (!existing) return null;
 
     const now = Date.now();
@@ -1259,37 +1240,58 @@ export async function saveAndSyncChildEdit(childId, updatedFields = {}, servantN
         : oldSyncKey;
 
     if (requestedSyncKey && oldSyncKey && requestedSyncKey !== oldSyncKey) {
-        return await moveChildBetweenClasses(childId, requestedSyncKey, updatedFields, modifier);
+        return await moveChildBetweenClasses(existing.id, requestedSyncKey, updatedFields, modifier);
     }
 
     const protectedPic = resolveProtectedProfilePic(updatedFields, existing);
+    const resolvedPhotoExplicitlyRemoved = isValidProfilePic(protectedPic)
+        ? false
+        : Boolean(updatedFields.photoExplicitlyRemoved ?? existing.photoExplicitlyRemoved);
+
+    const cleanId = String(existing.id);
     const updatedRecord = {
         ...existing,
         ...updatedFields,
-        id: String(existing.id),
+        id: cleanId,
         syncKey: requestedSyncKey || existing.syncKey,
         profilePic: protectedPic,
+        photoExplicitlyRemoved: resolvedPhotoExplicitlyRemoved,
+        deleted: false,
         isDeleted: false,
+        mergedIntoCode: null,
+        mergedInto: null,
+        archiveReason: null,
+        deletedAt: null,
+        deletedBy: null,
         lastModifiedBy: modifier,
         updatedAt: now,
         isDirty: true
     };
 
+    if (existing.id !== cleanId) {
+        try { await db.children.delete(existing.id); } catch (_) {}
+    }
     await db.children.put(updatedRecord);
 
     if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('children-updated'));
     }
 
+    let pushedOk = false;
     if (navigator.onLine && updatedRecord.syncKey) {
         try {
-            await pushSingleDirtyChildToCloud(updatedRecord, updatedRecord.syncKey);
+            const pushRes = await pushSingleDirtyChildToCloud(updatedRecord, updatedRecord.syncKey);
+            pushedOk = Boolean(pushRes?.pushed);
+            if (!pushedOk) {
+                await db.children.put({ ...updatedRecord, isDirty: true });
+            }
         } catch (err) {
             console.warn(' [saveAndSyncChildEdit] Immediate push deferred:', err?.message);
+            await db.children.put({ ...updatedRecord, isDirty: true });
         }
     }
 
-    return updatedRecord;
+    return { ...updatedRecord, isDirty: !pushedOk };
 }
 
 const _performReconcileAllClassesWithCloud = async (osrasList = []) => {
@@ -1400,10 +1402,10 @@ export async function reconcileAllClassesWithCloud(osrasList = []) {
     return lockPromise;
 }
 
-const _syncDataWithCloud = async () => {
+const _syncDataWithCloud = async ({ forceServer = false } = {}) => {
     try {
         // 1. هنجيب مفتاح الكلاود
-        const currentSyncKey = localStorage.getItem('currentSyncKey');
+        const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
 
         if (!currentSyncKey) {
             return { success: false, message: " غير مصرح! برجاء تسجيل الدخول بمفتاح الكلاود الخاص بأسرتك أولاً." };
@@ -1499,6 +1501,9 @@ const _syncDataWithCloud = async () => {
                     const mergedSettings = { ...localParsed, ...cloudSettings };
                     localStorage.setItem('appSettings', JSON.stringify(mergedSettings));
                     settingsUpdated = true;
+                    if (typeof window !== 'undefined') {
+                        window.dispatchEvent(new Event('appSettings-updated'));
+                    }
 
                     // Preserve any unsynced offline servant edits in db.servants (never blindly clear!)
                     try {
@@ -1514,7 +1519,6 @@ const _syncDataWithCloud = async () => {
         }
 
         const now = new Date().toISOString();
-        const lastSyncTime = localStorage.getItem('lastSyncTime') || '1970-01-01T00:00:00.000Z';
 
         // 4. قراءة الداتا المحلية من الموبايل
         const localChildren = (await db.children.toArray()) || [];
@@ -1527,7 +1531,7 @@ const _syncDataWithCloud = async () => {
         // CRITICAL (Part 2.2): Every child MUST be pushed strictly to `Osras/${child.syncKey}/children/${docId}`.
         // NEVER push a child to the caller's `currentSyncKey` if `child.syncKey` is different!
 
-        // 1a. رفع الأطفال
+        // 1a. رفع الأطفال (per-record try/catch so one failing record never aborts remaining dirty children)
         try {
             const fallbackSingleClassKey = (currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN')
                 ? currentSyncKey
@@ -1535,17 +1539,20 @@ const _syncDataWithCloud = async () => {
 
             for (const child of localChildren) {
                 if (!child.isDirty) continue;
+                try {
+                    const res = await pushSingleDirtyChildToCloud(child, fallbackSingleClassKey);
+                    if (!res.pushed) continue;
 
-                const res = await pushSingleDirtyChildToCloud(child, fallbackSingleClassKey);
-                if (!res.pushed) continue;
-
-                if (child.isDeleted) {
-                    pushLog.children.push(`${(child.name || '').split('')[0]}`);
-                } else {
-                    pushLog.children.push((child.name || '').split(' ')[0]);
+                    if (child.isDeleted) {
+                        pushLog.children.push(`${(child.name || '').split('')[0]}`);
+                    } else {
+                        pushLog.children.push((child.name || '').split(' ')[0]);
+                    }
+                    pushedChildrenIds.add(String(res.cleanId));
+                    pushedChildrenIds.add(String(child.id));
+                } catch (childErr) {
+                    console.warn(`[Sync] Failed pushing dirty child ${child.id}:`, childErr?.message);
                 }
-                pushedChildrenIds.add(String(res.cleanId));
-                pushedChildrenIds.add(String(child.id));
             }
         } catch (e) {
             console.error('Error syncing children push:', e);
@@ -1555,36 +1562,39 @@ const _syncDataWithCloud = async () => {
         try {
             for (const record of localAttendance) {
                 if (!record.isDirty) continue;
+                try {
+                    const targetKey = record.syncKey || ((currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN') ? currentSyncKey : '');
+                    if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
 
-                const targetKey = record.syncKey || ((currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN') ? currentSyncKey : '');
-                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+                    const sessionToken = String(record.sessionId || record.sessionKey || record.type);
+                    const docId = `${record.date}_${record.childId}_${sessionToken}`;
+                    const docRef = doc(firestore, 'Osras', targetKey, 'attendance', docId);
 
-                const sessionToken = String(record.sessionId || record.sessionKey || record.type);
-                const docId = `${record.date}_${record.childId}_${sessionToken}`;
-                const docRef = doc(firestore, 'Osras', targetKey, 'attendance', docId);
+                    if (record.isDeleted) {
+                        try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
+                        await db.attendance.delete(record.id);
+                        pushLog.attendance.push(record.date);
+                        pushedAttendanceIds.add(docId);
+                        continue;
+                    }
 
-                if (record.isDeleted) {
-                    try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
-                    await db.attendance.delete(record.id);
+                    const encryptedPayload = encryptData(cleanData({
+                        ...record,
+                        sessionId: sessionToken,
+                        sessionKey: sessionToken,
+                        status: record.status || 'present',
+                        syncKey: targetKey,
+                        isDirty: false,
+                        isDeleted: false,
+                        updatedAt: now
+                    }));
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.attendance.update(record.id, { isDirty: false, updatedAt: now });
                     pushLog.attendance.push(record.date);
                     pushedAttendanceIds.add(docId);
-                    continue;
+                } catch (attErr) {
+                    console.warn(`[Sync] Failed pushing dirty attendance ${record.id}:`, attErr?.message);
                 }
-
-                const encryptedPayload = encryptData(cleanData({
-                    ...record,
-                    sessionId: sessionToken,
-                    sessionKey: sessionToken,
-                    status: record.status || 'present',
-                    syncKey: targetKey,
-                    isDirty: false,
-                    isDeleted: false,
-                    updatedAt: now
-                }));
-                await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
-                await db.attendance.update(record.id, { isDirty: false, updatedAt: now });
-                pushLog.attendance.push(record.date);
-                pushedAttendanceIds.add(docId);
             }
         } catch (e) {
             console.error('Error syncing attendance push:', e);
@@ -1594,26 +1604,29 @@ const _syncDataWithCloud = async () => {
         try {
             for (const event of localEvents) {
                 if (!event.isDirty) continue;
+                try {
+                    let targetKey = event.syncKey || currentSyncKey;
+                    if (event.isGlobal || event.syncKey === 'global') targetKey = 'global';
+                    if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
 
-                let targetKey = event.syncKey || currentSyncKey;
-                if (event.isGlobal || event.syncKey === 'global') targetKey = 'global';
-                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+                    const docRef = doc(firestore, 'Osras', targetKey, 'events', event.id.toString());
 
-                const docRef = doc(firestore, 'Osras', targetKey, 'events', event.id.toString());
+                    if (event.isDeleted) {
+                        try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
+                        await db.events.delete(event.id);
+                        pushLog.events.push(`${event.title || event.id}`);
+                        pushedEventsIds.add(event.id);
+                        continue;
+                    }
 
-                if (event.isDeleted) {
-                    try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
-                    await db.events.delete(event.id);
-                    pushLog.events.push(`${event.title || event.id}`);
+                    const encryptedPayload = encryptData(cleanData({ ...event, syncKey: targetKey, isDirty: false, isDeleted: false, updatedAt: now }));
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.events.update(event.id, { isDirty: false, updatedAt: now });
+                    pushLog.events.push(event.title);
                     pushedEventsIds.add(event.id);
-                    continue;
+                } catch (evErr) {
+                    console.warn(`[Sync] Failed pushing dirty event ${event.id}:`, evErr?.message);
                 }
-
-                const encryptedPayload = encryptData(cleanData({ ...event, syncKey: targetKey, isDirty: false, isDeleted: false, updatedAt: now }));
-                await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
-                await db.events.update(event.id, { isDirty: false, updatedAt: now });
-                pushLog.events.push(event.title);
-                pushedEventsIds.add(event.id);
             }
         } catch (e) {
             console.error('Error syncing events push:', e);
@@ -1623,33 +1636,36 @@ const _syncDataWithCloud = async () => {
         try {
             for (const exam of localExams) {
                 if (!exam.isDirty) continue;
+                try {
+                    const targetKey = exam.syncKey || currentSyncKey;
+                    if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
 
-                const targetKey = exam.syncKey || currentSyncKey;
-                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+                    const examFirebaseId = exam.firebaseId || exam.id.toString();
+                    const docRef = doc(firestore, 'Osras', targetKey, 'exams', examFirebaseId);
 
-                const examFirebaseId = exam.firebaseId || exam.id.toString();
-                const docRef = doc(firestore, 'Osras', targetKey, 'exams', examFirebaseId);
+                    if (exam.isDeleted) {
+                        try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
+                        await db.exams.delete(exam.id);
+                        pushLog.exams.push(`${exam.examName || exam.id}`);
+                        pushedExamIds.add(examFirebaseId);
+                        continue;
+                    }
 
-                if (exam.isDeleted) {
-                    try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
-                    await db.exams.delete(exam.id);
-                    pushLog.exams.push(`${exam.examName || exam.id}`);
+                    const examDataForCloud = cleanData({
+                        id: examFirebaseId,
+                        examName: exam.examName,
+                        maxGrade: exam.maxGrade,
+                        date: exam.date,
+                        syncKey: targetKey,
+                        updatedAt: exam.updatedAt || now
+                    });
+                    await setDoc(docRef, examDataForCloud, { merge: true });
+                    await db.exams.update(exam.id, { isDirty: false, updatedAt: now, firebaseId: examFirebaseId });
+                    pushLog.exams.push(exam.examName);
                     pushedExamIds.add(examFirebaseId);
-                    continue;
+                } catch (exErr) {
+                    console.warn(`[Sync] Failed pushing dirty exam ${exam.id}:`, exErr?.message);
                 }
-
-                const examDataForCloud = cleanData({
-                    id: examFirebaseId,
-                    examName: exam.examName,
-                    maxGrade: exam.maxGrade,
-                    date: exam.date,
-                    syncKey: targetKey,
-                    updatedAt: exam.updatedAt || now
-                });
-                await setDoc(docRef, examDataForCloud, { merge: true });
-                await db.exams.update(exam.id, { isDirty: false, updatedAt: now, firebaseId: examFirebaseId });
-                pushLog.exams.push(exam.examName);
-                pushedExamIds.add(examFirebaseId);
             }
         } catch (e) {
             console.error('Error syncing exams push:', e);
@@ -1659,38 +1675,41 @@ const _syncDataWithCloud = async () => {
         try {
             for (const grade of localGrades) {
                 if (!grade.isDirty) continue;
+                try {
+                    const targetKey = grade.syncKey || currentSyncKey;
+                    if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+                    if (!grade.examId) continue;
 
-                const targetKey = grade.syncKey || currentSyncKey;
-                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
-                if (!grade.examId) continue;
+                    const gradeDocId = String(grade.childId);
+                    const docRef = doc(firestore, 'Osras', targetKey, 'exams', grade.examId, 'grades', gradeDocId);
+                    const gradeKey = `${grade.examId}_${grade.childId}`;
 
-                const gradeDocId = String(grade.childId);
-                const docRef = doc(firestore, 'Osras', targetKey, 'exams', grade.examId, 'grades', gradeDocId);
-                const gradeKey = `${grade.examId}_${grade.childId}`;
+                    if (grade.isDeleted) {
+                        try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
+                        await db.grades.delete(grade.id);
+                        pushLog.grades.push(`${gradeKey}`);
+                        pushedGradeKeys.add(gradeKey);
+                        continue;
+                    }
 
-                if (grade.isDeleted) {
-                    try { await deleteDoc(docRef); } catch (_e) { /* ignore */ }
-                    await db.grades.delete(grade.id);
-                    pushLog.grades.push(`${gradeKey}`);
+                    const gradeDataForCloud = cleanData({
+                        childId: grade.childId,
+                        grade: grade.grade,
+                        examId: grade.examId,
+                        examName: grade.examName,
+                        maxGrade: grade.maxGrade,
+                        date: grade.date,
+                        syncKey: targetKey,
+                        updatedAt: grade.updatedAt || now
+                    });
+                    const encryptedPayload = encryptData(gradeDataForCloud);
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.grades.update(grade.id, { isDirty: false, updatedAt: now });
+                    pushLog.grades.push(`${grade.examName}/${grade.childId}`);
                     pushedGradeKeys.add(gradeKey);
-                    continue;
+                } catch (grErr) {
+                    console.warn(`[Sync] Failed pushing dirty grade ${grade.id}:`, grErr?.message);
                 }
-
-                const gradeDataForCloud = cleanData({
-                    childId: grade.childId,
-                    grade: grade.grade,
-                    examId: grade.examId,
-                    examName: grade.examName,
-                    maxGrade: grade.maxGrade,
-                    date: grade.date,
-                    syncKey: targetKey,
-                    updatedAt: grade.updatedAt || now
-                });
-                const encryptedPayload = encryptData(gradeDataForCloud);
-                await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
-                await db.grades.update(grade.id, { isDirty: false, updatedAt: now });
-                pushLog.grades.push(`${grade.examName}/${grade.childId}`);
-                pushedGradeKeys.add(gradeKey);
             }
         } catch (e) {
             console.error('Error syncing grades push:', e);
@@ -1719,7 +1738,7 @@ const _syncDataWithCloud = async () => {
             if (!classKey || classKey === 'MASTER_ACCESS' || classKey === 'ADMIN_MODE' || classKey === 'STAGE_ADMIN') continue;
             try {
                 const classChildrenCol = collection(firestore, 'Osras', classKey, 'children');
-                const snap = await getDocs(classChildrenCol);
+                const snap = await fetchDocsSmart(classChildrenCol, forceServer);
                 const cloudDocs = (snap.docs || []).map(processCloudDoc).filter(Boolean);
                 classDocsBySyncKey.set(String(classKey), cloudDocs);
             } catch (err) {
@@ -1774,13 +1793,13 @@ const _syncDataWithCloud = async () => {
         // 2d. سحب الغياب مع مطابقة صارمة ومنع التكرار ودعم تعدد الجلسات (Multi-Session Attendance Pull)
         let cloudAttendance = [];
         if (isAdmin && (currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE')) {
-            const attSnap = await getDocs(collectionGroup(firestore, 'attendance'));
+            const attSnap = await fetchDocsSmart(collectionGroup(firestore, 'attendance'), forceServer);
             cloudAttendance = (attSnap?.docs || []).map(processCloudDoc).filter(Boolean);
         } else if (isStageAdmin && currentSyncKey === 'STAGE_ADMIN') {
-            const attSnaps = await Promise.all(classesToSync.map(key => getDocs(collection(firestore, 'Osras', key, 'attendance'))));
+            const attSnaps = await Promise.all(classesToSync.map(key => fetchDocsSmart(collection(firestore, 'Osras', key, 'attendance'), forceServer)));
             cloudAttendance = attSnaps.flatMap(snap => (snap?.docs || []).map(processCloudDoc)).filter(Boolean);
         } else {
-            const attSnap = await getDocs(collection(firestore, 'Osras', currentSyncKey, 'attendance'));
+            const attSnap = await fetchDocsSmart(collection(firestore, 'Osras', currentSyncKey, 'attendance'), forceServer);
             cloudAttendance = (attSnap?.docs || []).map(processCloudDoc).filter(Boolean);
         }
 
@@ -1881,18 +1900,18 @@ const _syncDataWithCloud = async () => {
         // 2e. سحب الأحداث (Events Pull & Reconciliation)
         let cloudEvents = [];
         if (isAdmin && (currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE')) {
-            const eventsSnapshot = await getDocs(collectionGroup(firestore, 'events'));
+            const eventsSnapshot = await fetchDocsSmart(collectionGroup(firestore, 'events'), forceServer);
             cloudEvents = (eventsSnapshot?.docs || []).map(processCloudDoc).filter(Boolean);
         } else if (isStageAdmin && currentSyncKey === 'STAGE_ADMIN') {
-            const eventsSnaps = await Promise.all(classesToSync.map(key => getDocs(collection(firestore, 'Osras', key, 'events'))));
-            const globalEventsSnapshot = await getDocs(collection(firestore, 'Osras', 'global', 'events'));
+            const eventsSnaps = await Promise.all(classesToSync.map(key => fetchDocsSmart(collection(firestore, 'Osras', key, 'events'), forceServer)));
+            const globalEventsSnapshot = await fetchDocsSmart(collection(firestore, 'Osras', 'global', 'events'), forceServer);
             cloudEvents = [
                 ...eventsSnaps.flatMap(snap => (snap?.docs || []).map(processCloudDoc)).filter(Boolean),
                 ...(globalEventsSnapshot?.docs || []).map(processCloudDoc).filter(Boolean)
             ];
         } else {
-            const eventsSnapshot = await getDocs(collection(firestore, 'Osras', currentSyncKey, 'events'));
-            const globalEventsSnapshot = await getDocs(collection(firestore, 'Osras', 'global', 'events'));
+            const eventsSnapshot = await fetchDocsSmart(collection(firestore, 'Osras', currentSyncKey, 'events'), forceServer);
+            const globalEventsSnapshot = await fetchDocsSmart(collection(firestore, 'Osras', 'global', 'events'), forceServer);
             cloudEvents = [
                 ...(eventsSnapshot?.docs || []).map(processCloudDoc).filter(Boolean),
                 ...(globalEventsSnapshot?.docs || []).map(processCloudDoc).filter(Boolean)
@@ -1919,7 +1938,9 @@ const _syncDataWithCloud = async () => {
                 pullLog.eventsAdded.push(cloudEvent.title || 'حدث');
                 await db.events.put(eventToSave);
             } else {
-                if (parseTimestampMs(cloudEvent.updatedAt) > parseTimestampMs(lastSyncTime) && !localMatch.isDirty) {
+                const cloudTime = parseTimestampMs(cloudEvent.updatedAt);
+                const localTime = parseTimestampMs(localMatch.updatedAt);
+                if (cloudTime >= localTime && !localMatch.isDirty) {
                     pullLog.eventsUpdated.push(cloudEvent.title || 'حدث');
                     await db.events.put(eventToSave);
                 }
@@ -1938,16 +1959,16 @@ const _syncDataWithCloud = async () => {
         // 2f. سحب ومطابقة الامتحانات والدرجات (Exams & Grades Pull & Reconciliation)
         let cloudExamsList = [];
         if (isAdmin && (currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE')) {
-            const examsSnapshot = await getDocs(collectionGroup(firestore, 'exams'));
+            const examsSnapshot = await fetchDocsSmart(collectionGroup(firestore, 'exams'), forceServer);
             cloudExamsList = (examsSnapshot?.docs || [])
                 .filter(d => d.ref.parent.id === 'exams' && d.id !== '_placeholder' && !d.data().placeholder)
                 .map(d => ({ firebaseId: d.id, ...d.data() }))
                 .filter(Boolean);
         } else if (isStageAdmin && currentSyncKey === 'STAGE_ADMIN') {
-            const examsSnaps = await Promise.all(classesToSync.map(key => getDocs(collection(firestore, 'Osras', key, 'exams'))));
+            const examsSnaps = await Promise.all(classesToSync.map(key => fetchDocsSmart(collection(firestore, 'Osras', key, 'exams'), forceServer)));
             cloudExamsList = examsSnaps.flatMap(snap => (snap?.docs || []).filter(d => d.id !== '_placeholder' && !d.data().placeholder).map(d => ({ firebaseId: d.id, ...d.data() }))).filter(Boolean);
         } else {
-            const examsSnapshot = await getDocs(collection(firestore, 'Osras', currentSyncKey, 'exams'));
+            const examsSnapshot = await fetchDocsSmart(collection(firestore, 'Osras', currentSyncKey, 'exams'), forceServer);
             cloudExamsList = (examsSnapshot?.docs || []).filter(d => d.id !== '_placeholder' && !d.data().placeholder).map(d => ({ firebaseId: d.id, ...d.data() })).filter(Boolean);
         }
 
@@ -1981,7 +2002,9 @@ const _syncDataWithCloud = async () => {
                 pullLog.examsAdded.push(cloudExam.examName);
                 await db.exams.add(examToSave);
             } else {
-                if (parseTimestampMs(cloudExam.updatedAt) > parseTimestampMs(lastSyncTime) && !localMatch.isDirty) {
+                const cloudTime = parseTimestampMs(cloudExam.updatedAt);
+                const localTime = parseTimestampMs(localMatch.updatedAt);
+                if (cloudTime >= localTime && !localMatch.isDirty) {
                     pullLog.examsUpdated.push(cloudExam.examName);
                     await db.exams.update(localMatch.id, examToSave);
                 }
@@ -1989,7 +2012,7 @@ const _syncDataWithCloud = async () => {
 
             try {
                 const gradesColRef = collection(firestore, 'Osras', String(syncKeyToSave), 'exams', cloudExam.firebaseId, 'grades');
-                const gradesSnapshot = await getDocs(gradesColRef);
+                const gradesSnapshot = await fetchDocsSmart(gradesColRef, forceServer);
                 const cloudChildIdsForExam = new Set();
 
                 for (const gradeDoc of (gradesSnapshot?.docs || [])) {
@@ -2025,7 +2048,9 @@ const _syncDataWithCloud = async () => {
                         const newId = await db.grades.add(gradeToSave);
                         localGradesMap.set(gradeKey, { ...gradeToSave, id: newId });
                     } else {
-                        if (parseTimestampMs(gradeData.updatedAt) > parseTimestampMs(lastSyncTime) && !localGradeMatch.isDirty) {
+                        const cloudTime = parseTimestampMs(gradeData.updatedAt);
+                        const localTime = parseTimestampMs(localGradeMatch.updatedAt);
+                        if (cloudTime >= localTime && !localGradeMatch.isDirty) {
                             pullLog.gradesUpdated.push(`${cloudExam.examName}/${cleanChildId}`);
                             await db.grades.update(localGradeMatch.id, gradeToSave);
                             localGradesMap.set(gradeKey, { ...gradeToSave, id: localGradeMatch.id });
@@ -2106,52 +2131,324 @@ const _syncDataWithCloud = async () => {
     }
 };
 
-const _performSyncDataWithCloud = async (retryCount = 0) => {
+/**
+ * Helper to count remaining dirty records across all Dexie tables (for reactive syncState updates).
+ */
+async function countAllLocalDirtyRecords() {
+    try {
+        const isDirtyRec = (r) => r && (r.isDirty === true || r.isDirty === 1);
+        const [children, attendance, events, grades, exams, servants] = await Promise.all([
+            db.children.filter(isDirtyRec).count(),
+            db.attendance.filter(isDirtyRec).count(),
+            db.events.filter(isDirtyRec).count(),
+            db.grades.filter(isDirtyRec).count(),
+            db.exams.filter(isDirtyRec).count(),
+            db.servants ? db.servants.filter(isDirtyRec).count() : 0
+        ]);
+        return children + attendance + events + grades + exams + servants;
+    } catch {
+        return getSyncState().dirtyCount || 0;
+    }
+}
+
+/**
+ * Lightweight dirty-only push: pushes all local `isDirty` records across
+ * `children`, `attendance`, `events`, `exams`, and `grades` without running a heavy full pull.
+ * Updates `syncState` cleanly across its lifecycle.
+ */
+export async function pushDirtyRecordsOnly() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncState({ isOnline: false });
+        return { success: false, pushed: 0, failed: 0, message: 'لا يوجد اتصال بالإنترنت.' };
+    }
+
+    if (activeDirtyPushPromise) {
+        return activeDirtyPushPromise;
+    }
+
+    const pushPromise = (async () => {
+        const currentSyncKey = typeof localStorage !== 'undefined'
+            ? String(localStorage.getItem('currentSyncKey') || '').trim()
+            : '';
+        if (!currentSyncKey) {
+            return { success: false, pushed: 0, failed: 0, message: 'غير مصرح.' };
+        }
+
+        const isDirtyRec = (r) => r && (r.isDirty === true || r.isDirty === 1);
+        const [dirtyChildren, dirtyAttendance, dirtyEvents, dirtyExams, dirtyGrades] = await Promise.all([
+            db.children.filter(isDirtyRec).toArray(),
+            db.attendance.filter(isDirtyRec).toArray(),
+            db.events.filter(isDirtyRec).toArray(),
+            db.exams.filter(isDirtyRec).toArray(),
+            db.grades.filter(isDirtyRec).toArray()
+        ]);
+
+        const totalToPush = dirtyChildren.length + dirtyAttendance.length + dirtyEvents.length + dirtyExams.length + dirtyGrades.length;
+        if (totalToPush === 0) {
+            const remaining = await countAllLocalDirtyRecords();
+            setSyncState({ dirtyCount: remaining, lastSyncError: null });
+            return { success: true, pushed: 0, failed: 0, remainingDirty: remaining };
+        }
+
+        setSyncState({ isSyncing: true, lastSyncError: null });
+        const nowIso = new Date().toISOString();
+        const fallbackSingleClassKey = (currentSyncKey !== 'MASTER_ACCESS' && currentSyncKey !== 'ADMIN_MODE' && currentSyncKey !== 'STAGE_ADMIN')
+            ? currentSyncKey
+            : '';
+
+        let pushedCount = 0;
+        let failedCount = 0;
+        let firstError = null;
+
+        // 1. Dirty children
+        for (const child of dirtyChildren) {
+            try {
+                const res = await pushSingleDirtyChildToCloud(child, fallbackSingleClassKey);
+                if (res?.pushed) {
+                    pushedCount++;
+                } else if (res?.collision) {
+                    failedCount++;
+                    if (!firstError) firstError = 'تعارض في كود المخدوم';
+                }
+            } catch (err) {
+                failedCount++;
+                if (!firstError) firstError = err?.message || 'child_push_error';
+                console.warn(`[DirtyPush] Child ${child.id} push error:`, err?.message);
+            }
+        }
+
+        // 2. Dirty attendance
+        for (const record of dirtyAttendance) {
+            try {
+                const targetKey = record.syncKey || fallbackSingleClassKey;
+                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+
+                const sessionToken = String(record.sessionId || record.sessionKey || record.type);
+                const docId = `${record.date}_${record.childId}_${sessionToken}`;
+                const docRef = doc(firestore, 'Osras', targetKey, 'attendance', docId);
+
+                if (record.isDeleted) {
+                    try { await deleteDoc(docRef); } catch (_) {}
+                    await db.attendance.delete(record.id);
+                } else {
+                    const encryptedPayload = encryptData(cleanData({
+                        ...record,
+                        sessionId: sessionToken,
+                        sessionKey: sessionToken,
+                        status: record.status || 'present',
+                        syncKey: targetKey,
+                        isDirty: false,
+                        isDeleted: false,
+                        updatedAt: nowIso
+                    }));
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.attendance.update(record.id, { isDirty: false, updatedAt: nowIso });
+                }
+                pushedCount++;
+            } catch (err) {
+                failedCount++;
+                if (!firstError) firstError = err?.message || 'attendance_push_error';
+                console.warn(`[DirtyPush] Attendance ${record.id} push error:`, err?.message);
+            }
+        }
+
+        // 3. Dirty events
+        for (const event of dirtyEvents) {
+            try {
+                let targetKey = event.syncKey || fallbackSingleClassKey;
+                if (event.isGlobal || event.syncKey === 'global') targetKey = 'global';
+                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+
+                const docRef = doc(firestore, 'Osras', targetKey, 'events', event.id.toString());
+                if (event.isDeleted) {
+                    try { await deleteDoc(docRef); } catch (_) {}
+                    await db.events.delete(event.id);
+                } else {
+                    const encryptedPayload = encryptData(cleanData({ ...event, syncKey: targetKey, isDirty: false, isDeleted: false, updatedAt: nowIso }));
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.events.update(event.id, { isDirty: false, updatedAt: nowIso });
+                }
+                pushedCount++;
+            } catch (err) {
+                failedCount++;
+                if (!firstError) firstError = err?.message || 'event_push_error';
+                console.warn(`[DirtyPush] Event ${event.id} push error:`, err?.message);
+            }
+        }
+
+        // 4. Dirty exams
+        for (const exam of dirtyExams) {
+            try {
+                const targetKey = exam.syncKey || fallbackSingleClassKey;
+                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+
+                const examFirebaseId = exam.firebaseId || exam.id.toString();
+                const docRef = doc(firestore, 'Osras', targetKey, 'exams', examFirebaseId);
+                if (exam.isDeleted) {
+                    try { await deleteDoc(docRef); } catch (_) {}
+                    await db.exams.delete(exam.id);
+                } else {
+                    const examDataForCloud = cleanData({
+                        id: examFirebaseId,
+                        examName: exam.examName,
+                        maxGrade: exam.maxGrade,
+                        date: exam.date,
+                        syncKey: targetKey,
+                        updatedAt: exam.updatedAt || nowIso
+                    });
+                    await setDoc(docRef, examDataForCloud, { merge: true });
+                    await db.exams.update(exam.id, { isDirty: false, updatedAt: nowIso, firebaseId: examFirebaseId });
+                }
+                pushedCount++;
+            } catch (err) {
+                failedCount++;
+                if (!firstError) firstError = err?.message || 'exam_push_error';
+                console.warn(`[DirtyPush] Exam ${exam.id} push error:`, err?.message);
+            }
+        }
+
+        // 5. Dirty grades
+        for (const grade of dirtyGrades) {
+            try {
+                const targetKey = grade.syncKey || fallbackSingleClassKey;
+                if (!targetKey || targetKey === 'MASTER_ACCESS' || targetKey === 'ADMIN_MODE' || targetKey === 'STAGE_ADMIN') continue;
+                if (!grade.examId) continue;
+
+                const gradeDocId = String(grade.childId);
+                const docRef = doc(firestore, 'Osras', targetKey, 'exams', grade.examId, 'grades', gradeDocId);
+                if (grade.isDeleted) {
+                    try { await deleteDoc(docRef); } catch (_) {}
+                    await db.grades.delete(grade.id);
+                } else {
+                    const gradeDataForCloud = cleanData({
+                        childId: grade.childId,
+                        grade: grade.grade,
+                        examId: grade.examId,
+                        examName: grade.examName,
+                        maxGrade: grade.maxGrade,
+                        date: grade.date,
+                        syncKey: targetKey,
+                        updatedAt: grade.updatedAt || nowIso
+                    });
+                    const encryptedPayload = encryptData(gradeDataForCloud);
+                    await setDoc(docRef, { payload: encryptedPayload }, { merge: true });
+                    await db.grades.update(grade.id, { isDirty: false, updatedAt: nowIso });
+                }
+                pushedCount++;
+            } catch (err) {
+                failedCount++;
+                if (!firstError) firstError = err?.message || 'grade_push_error';
+                console.warn(`[DirtyPush] Grade ${grade.id} push error:`, err?.message);
+            }
+        }
+
+        const remainingDirty = await countAllLocalDirtyRecords();
+        setSyncState({
+            isSyncing: false,
+            dirtyCount: remainingDirty,
+            lastSyncedAt: failedCount === 0 ? Date.now() : getSyncState().lastSyncedAt,
+            lastSyncError: failedCount > 0 ? firstError : null
+        });
+
+        return {
+            success: failedCount === 0,
+            pushed: pushedCount,
+            failed: failedCount,
+            remainingDirty
+        };
+    })().finally(() => {
+        activeDirtyPushPromise = null;
+    });
+
+    activeDirtyPushPromise = pushPromise;
+    return pushPromise;
+}
+
+const _performSyncDataWithCloud = async (options = {}) => {
+    const retryCount = typeof options === 'number' ? options : (options?.retryCount || 0);
+    const forceServer = typeof options === 'object' ? Boolean(options?.forceServer) : false;
+
     if (!navigator.onLine) {
+        setSyncState({ isOnline: false, isSyncing: false });
         return { success: false, message: " لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
     }
 
     if (retryCount === 0) {
-        window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'syncing' } }));
+        setSyncState({ isSyncing: true, lastSyncError: null });
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'syncing' } }));
+        }
     }
 
     try {
-        const syncTask = _syncDataWithCloud();
+        const syncTask = _syncDataWithCloud({ forceServer });
 
         const timeoutTask = new Promise((_, reject) => 
             setTimeout(() => reject(new Error("NETWORK_TIMEOUT")), 60000)
         );
 
         const result = await Promise.race([syncTask, timeoutTask]);
-        
+        const remainingDirty = await countAllLocalDirtyRecords();
+
         if (result.success) {
-            window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'success', time: Date.now() } }));
+            const doneAt = Date.now();
+            setSyncState({
+                isSyncing: false,
+                dirtyCount: remainingDirty,
+                lastSyncedAt: doneAt,
+                lastSyncError: null,
+                ...(forceServer ? { fromCache: false } : {})
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'success', time: doneAt } }));
+            }
         } else {
-            window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+            setSyncState({
+                isSyncing: false,
+                dirtyCount: remainingDirty,
+                lastSyncError: result.message || 'sync_failed'
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+            }
         }
-        
+
         return result;
 
     } catch (error) {
         if (error.message === "NETWORK_TIMEOUT") {
             if (retryCount < 1) {
                 console.log(" Sync timeout. Retrying gracefully...");
-                return await _performSyncDataWithCloud(retryCount + 1);
+                return await _performSyncDataWithCloud({ retryCount: retryCount + 1, forceServer });
             }
-            window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+            setSyncState({
+                isSyncing: false,
+                lastSyncError: 'انتهت مهلة الاتصال بالإنترنت'
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+            }
             return { success: false, message: " انتهت مهلة الاتصال بالإنترنت أثناء الرفع. الرجاء التأكد من استقرار الشبكة." };
         }
-        window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+        setSyncState({
+            isSyncing: false,
+            lastSyncError: error?.message || 'sync_error'
+        });
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('global-sync-status', { detail: { status: 'error' } }));
+        }
         return { success: false, message: `حصلت مشكلة: ${error.message}` };
     }
 };
 
 /**
  * Global synchronized cloud push & pull.
+ * Accepts `{ forceServer = false, retryCount = 0 }` (or legacy numeric `retryCount`).
  * Guarded by activeSyncPromise singleton to prevent concurrent overlapping sync cycles.
  */
-export const syncDataWithCloud = async (retryCount = 0) => {
+export const syncDataWithCloud = async (options = {}) => {
     if (!navigator.onLine) {
+        setSyncState({ isOnline: false, isSyncing: false });
         return { success: false, message: " لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً." };
     }
 
@@ -2163,15 +2460,24 @@ export const syncDataWithCloud = async (retryCount = 0) => {
         return { success: false, stillRunningInBackground: true, message: " المزامنة السابقة ما زالت تكمل في الخلفية." };
     }
 
+    const normalizedOpts = typeof options === 'number'
+        ? { retryCount: options, forceServer: false }
+        : { retryCount: options?.retryCount || 0, forceServer: Boolean(options?.forceServer) };
+
     const lockPromise = (async () => {
         try {
-            return await runJobWithSafetyTimeout(
+            const res = await runJobWithSafetyTimeout(
                 'sync',
-                () => _performSyncDataWithCloud(retryCount),
+                () => _performSyncDataWithCloud(normalizedOpts),
                 { success: false, timedOut: true, message: " المزامنة مستمرة في الخلفية (تجاوزت 12 ثانية)." }
             );
+            if (res?.timedOut) {
+                setSyncState({ isSyncing: false });
+            }
+            return res;
         } catch (err) {
             console.error(' [Sync] Unexpected error:', err);
+            setSyncState({ isSyncing: false, lastSyncError: err?.message || 'sync_error' });
             return { success: false, message: `حصلت مشكلة: ${err?.message || ''}` };
         } finally {
             if (activeSyncPromise === lockPromise) activeSyncPromise = null;
@@ -2181,6 +2487,18 @@ export const syncDataWithCloud = async (retryCount = 0) => {
 
     return lockPromise;
 };
+
+/**
+ * 1-tap instant sync: pushes all dirty local edits first, then forces a fresh server-verified pull.
+ */
+export async function forceInstantSync() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncState({ isOnline: false, isSyncing: false, lastSyncError: 'لا يوجد اتصال بالإنترنت' });
+        return { success: false, message: 'لا يوجد اتصال بالإنترنت. يرجى المحاولة لاحقاً.' };
+    }
+    await pushDirtyRecordsOnly();
+    return await syncDataWithCloud({ forceServer: true });
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // PART 5: DATA AUDIT & RECOVERY CENTER (فحص واستعادة بيانات الفصول والصور)
@@ -2484,7 +2802,11 @@ export async function resolveCrossClassConflictChoice(conflictItem, chosenSyncKe
         syncKey: targetSyncKey,
         oldSyncKey: null,
         movedTo: null,
+        deleted: false,
         isDeleted: false,
+        mergedIntoCode: null,
+        mergedInto: null,
+        archiveReason: null,
         deletedAt: null,
         deletedBy: null,
         lastModifiedBy: modifier,
@@ -2574,7 +2896,11 @@ export async function restoreDeletedOrOrphanChild(recoveryItem, targetSyncKeyOve
         syncKey: targetKey,
         oldSyncKey: null,
         movedTo: null,
+        deleted: false,
         isDeleted: false,
+        mergedIntoCode: null,
+        mergedInto: null,
+        archiveReason: null,
         deletedAt: null,
         deletedBy: null,
         restoredAt: now,
@@ -2923,11 +3249,13 @@ async function _performRestoreAllHiddenChildren({ osrasList = [], onProgress = n
             ...merged,
             id: childId,
             syncKey: copy.syncKey,
+            deleted: false,
             isDeleted: false,
             deletedAt: null,
             deletedBy: null,
             archiveReason: null,
             mergedInto: null,
+            mergedIntoCode: null,
             movedTo: null,
             oldSyncKey: null,
             restoredAt: now,
@@ -2986,11 +3314,13 @@ async function _performRestoreAllHiddenChildren({ osrasList = [], onProgress = n
             ...mergeChildRecordsPreservingPhoto(mergedCloud, localRec || {}),
             id: childId,
             syncKey: best.syncKey,
+            deleted: false,
             isDeleted: false,
             deletedAt: null,
             deletedBy: null,
             archiveReason: null,
             mergedInto: null,
+            mergedIntoCode: null,
             movedTo: null,
             isDirty: Boolean(mergedCloud.isDirty)
         });
@@ -3020,11 +3350,13 @@ async function _performRestoreAllHiddenChildren({ osrasList = [], onProgress = n
         const restored = stripInternalChildFields({
             ...localRec,
             syncKey: targetKey,
+            deleted: false,
             isDeleted: false,
             deletedAt: null,
             deletedBy: null,
             archiveReason: null,
             mergedInto: null,
+            mergedIntoCode: null,
             movedTo: null,
             oldSyncKey: null,
             restoredAt: now,

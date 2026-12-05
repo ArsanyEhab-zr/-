@@ -47,27 +47,28 @@ export function isValidProfilePic(val) {
 export function isValidPersistableImage(val) {
     if (!isValidProfilePic(val)) return false;
     const trimmed = val.trim();
-    return (
-        (trimmed.startsWith('http://') ||
-            trimmed.startsWith('https://') ||
-            trimmed.startsWith('data:image/')) &&
-        trimmed.length > 100
-    );
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        return trimmed.length > 15;
+    }
+    if (trimmed.startsWith('data:image/')) {
+        return !trimmed.startsWith('data:image/svg+xml') && trimmed.length > 100;
+    }
+    return false;
 }
 
 /**
  * Protects `profilePic` when merging two child records (Cloud vs Local in Push/Pull/Realtime sync).
- * Always preserves a valid non-empty photo unless `photoExplicitlyRemoved === true`.
+ * Always preserves a valid non-empty photo unless `photoExplicitlyRemoved === true` and no valid new photo is present.
  */
 export function resolveProtectedProfilePic(primaryRecord, secondaryRecord) {
-    if (primaryRecord?.photoExplicitlyRemoved === true) {
-        return '';
-    }
     const primaryPic = primaryRecord?.profilePic;
     const secondaryPic = secondaryRecord?.profilePic;
 
     if (isValidProfilePic(primaryPic)) {
         return getRawCloudinaryUrl(primaryPic.trim());
+    }
+    if (primaryRecord?.photoExplicitlyRemoved === true) {
+        return '';
     }
     if (isValidProfilePic(secondaryPic) && secondaryRecord?.photoExplicitlyRemoved !== true) {
         return getRawCloudinaryUrl(secondaryPic.trim());
@@ -96,18 +97,50 @@ export function getServantPhotoUrl(servant) {
 }
 
 /**
- * Handles image loading errors gracefully by substituting the default avatar without infinite loops.
+ * Handles image loading errors gracefully by performing 1 automatic cache-busted retry
+ * for HTTP/HTTPS URLs before permanently substituting the default avatar without infinite loops.
  */
 export function handleImageError(e, fallback = DEFAULT_AVATAR_DATA_URI) {
-    if (e?.target) {
-        e.target.onerror = null;
-        const replacement = fallback || DEFAULT_AVATAR_DATA_URI;
-        if (e.target.src !== replacement) {
-            e.target.src = replacement;
+    const img = e?.target;
+    if (!img) return;
+
+    const replacement = fallback || DEFAULT_AVATAR_DATA_URI;
+    const currentSrc = String(img.currentSrc || img.src || '').trim();
+
+    if (
+        img.dataset &&
+        img.dataset.retried !== '1' &&
+        (currentSrc.startsWith('http://') || currentSrc.startsWith('https://'))
+    ) {
+        img.dataset.retried = '1';
+        const baseUrl = currentSrc
+            .replace(/([?&])_imgRetry=\d+(&?)/, (_, sep, trailing) => (trailing ? sep : ''))
+            .replace(/[?&]$/, '');
+        const separator = baseUrl.includes('?') ? '&' : '?';
+        const retrySrc = `${baseUrl}${separator}_imgRetry=${Date.now()}`;
+
+        if (typeof setTimeout === 'function') {
+            setTimeout(() => {
+                try {
+                    if (img.isConnected !== false) {
+                        img.src = retrySrc;
+                    }
+                } catch {
+                    // Ignore retry errors on detached image elements
+                }
+            }, 1200);
+        } else {
+            img.src = retrySrc;
         }
-        if (e.target.style && e.target.style.display === 'none') {
-            e.target.style.display = '';
-        }
+        return;
+    }
+
+    img.onerror = null;
+    if (img.src !== replacement) {
+        img.src = replacement;
+    }
+    if (img.style && img.style.display === 'none') {
+        img.style.display = '';
     }
 }
 

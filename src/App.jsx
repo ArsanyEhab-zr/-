@@ -3,29 +3,34 @@ import useNetworkStatus from './hooks/useNetworkStatus';
 import useChildrenRealtimeSync from './hooks/useChildrenRealtimeSync';
 import { Routes, Route, useLocation, Navigate } from 'react-router-dom';
 import { isParentEdition, isStaffEdition } from './config/tenantConfig';
+import { isStrictAdminSession } from './utils/adminAuth';
 
-const Home = lazy(() => import('./pages/Home'));
-const Dashboard = lazy(() => import('./pages/Dashboard'));
-const ChildProfile = lazy(() => import('./pages/ChildProfile'));
-const ChildInfo = lazy(() => import('./pages/ChildInfo'));
-const Attendance = lazy(() => import('./pages/Attendance'));
-const Visitation = lazy(() => import('./pages/Visitation'));
-const ExamsManager = lazy(() => import('./pages/ExamsManager'));
-const InfoDirectory = lazy(() => import('./pages/InfoDirectory'));
-const ChurchHierarchy = lazy(() => import('./pages/ChurchHierarchy'));
-const Login = lazy(() => import('./pages/Login'));
+const IS_PARENT_BUILD = import.meta.env.VITE_APP_EDITION === 'parent';
+
 const ParentLogin = lazy(() => import('./pages/ParentLogin'));
 const ParentDashboard = lazy(() => import('./pages/ParentDashboard'));
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'));
-const SignUp = lazy(() => import('./pages/SignUp'));
-const SystemAdmin = lazy(() => import('./pages/SystemAdmin'));
-const PdfViewer = lazy(() => import('./pages/PdfViewer'));
-const QrAttendance = lazy(() => import('./pages/QrAttendance'));
-const QrCardGenerator = lazy(() => import('./pages/QrCardGenerator'));
-const MasterDashboard = lazy(() => import('./pages/MasterDashboard'));
-const ServantsFollowUp = lazy(() => import('./pages/ServantsFollowUp'));
-const ServantsMonthlyReport = lazy(() => import('./pages/ServantsMonthlyReport'));
-const ServantSelfCheckIn = lazy(() => import('./pages/ServantSelfCheckIn'));
+
+const Home = IS_PARENT_BUILD ? null : lazy(() => import('./pages/Home'));
+const Dashboard = IS_PARENT_BUILD ? null : lazy(() => import('./pages/Dashboard'));
+const ChildProfile = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ChildProfile'));
+const ChildInfo = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ChildInfo'));
+const Attendance = IS_PARENT_BUILD ? null : lazy(() => import('./pages/Attendance'));
+const Visitation = IS_PARENT_BUILD ? null : lazy(() => import('./pages/Visitation'));
+const ExamsManager = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ExamsManager'));
+const InfoDirectory = IS_PARENT_BUILD ? null : lazy(() => import('./pages/InfoDirectory'));
+const ChurchHierarchy = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ChurchHierarchy'));
+const Login = IS_PARENT_BUILD ? null : lazy(() => import('./pages/Login'));
+const SignUp = IS_PARENT_BUILD ? null : lazy(() => import('./pages/SignUp'));
+const SystemAdmin = IS_PARENT_BUILD ? null : lazy(() => import('./pages/SystemAdmin'));
+const PdfViewer = IS_PARENT_BUILD ? null : lazy(() => import('./pages/PdfViewer'));
+const QrAttendance = IS_PARENT_BUILD ? null : lazy(() => import('./pages/QrAttendance'));
+const QrCardGenerator = IS_PARENT_BUILD ? null : lazy(() => import('./pages/QrCardGenerator'));
+const MasterDashboard = IS_PARENT_BUILD ? null : lazy(() => import('./pages/MasterDashboard'));
+const ServantsFollowUp = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ServantsFollowUp'));
+const ServantsMonthlyReport = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ServantsMonthlyReport'));
+const ServantsClassHub = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ServantsClassHub'));
+const ServantSelfCheckIn = IS_PARENT_BUILD ? null : lazy(() => import('./pages/ServantSelfCheckIn'));
 
 import BottomNav from './components/BottomNav';
 import Footer from './components/Footer';
@@ -39,9 +44,9 @@ import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor } from '@capacitor/core';
 import { Download, AlertTriangle, Rocket, ArrowRight, RotateCcw } from 'lucide-react';
 
-const CalendarPage = lazy(() => import('./pages/CalendarPage'));
-const AddEventPage = lazy(() => import('./pages/AddEventPage'));
-const EventDetailsPage = lazy(() => import('./pages/EventDetailsPage'));
+const CalendarPage = IS_PARENT_BUILD ? null : lazy(() => import('./pages/CalendarPage'));
+const AddEventPage = IS_PARENT_BUILD ? null : lazy(() => import('./pages/AddEventPage'));
+const EventDetailsPage = IS_PARENT_BUILD ? null : lazy(() => import('./pages/EventDetailsPage'));
 
 const CURRENT_APP_VERSION = '1.4';
 
@@ -228,6 +233,13 @@ function ServantProtectedRoute({ children }) {
   return isAuthenticated ? children : <Navigate to="/login" replace />;
 }
 
+function AdminOnlyRoute({ children }) {
+  if (isParentEdition()) return <Navigate to="/" replace />;
+  if (!localStorage.getItem('currentSyncKey')) return <Navigate to="/login" replace />;
+  if (!isStrictAdminSession()) return <Navigate to="/" replace />;
+  return children;
+}
+
 function ParentProtectedRoute({ children }) {
   const isParentAuthenticated = !!localStorage.getItem('parentChildId');
   return isParentAuthenticated ? children : <Navigate to="/parent-login" replace />;
@@ -248,7 +260,7 @@ function StaffAppShell() {
   const isAuthenticated = !!localStorage.getItem('currentSyncKey');
 
   const hideBottomNavPages = [
-    '/dashboard', '/login', '/signup', '/admin', '/pdf-viewer', '/master-dashboard', '/info-directory',
+    '/dashboard', '/login', '/signup', '/admin', '/admin/servants-hub', '/pdf-viewer', '/master-dashboard', '/info-directory',
     '/calendar', '/add-event', '/parent-login', '/parent-dashboard', '/privacy-policy', '/qr-attendance', '/generate-cards'
   ];
   const isEventDetailsPage = location.pathname.startsWith('/event/');
@@ -312,8 +324,9 @@ function StaffAppShell() {
 
             <Route path="/hierarchy" element={<ServantProtectedRoute><ChurchHierarchy /></ServantProtectedRoute>} />
             <Route path="/admin" element={<ServantProtectedRoute><SystemAdmin /></ServantProtectedRoute>} />
-            <Route path="/admin/servants-followup" element={<ServantProtectedRoute><ServantsFollowUp /></ServantProtectedRoute>} />
-            <Route path="/admin/servants-report" element={<ServantProtectedRoute><ServantsMonthlyReport /></ServantProtectedRoute>} />
+            <Route path="/admin/servants-hub" element={<AdminOnlyRoute><ServantsClassHub /></AdminOnlyRoute>} />
+            <Route path="/admin/servants-followup" element={<AdminOnlyRoute><ServantsFollowUp /></AdminOnlyRoute>} />
+            <Route path="/admin/servants-report" element={<AdminOnlyRoute><ServantsMonthlyReport /></AdminOnlyRoute>} />
 
             <Route path="/calendar" element={<ServantProtectedRoute><CalendarPage /></ServantProtectedRoute>} />
             <Route path="/add-event" element={<ServantProtectedRoute><AddEventPage /></ServantProtectedRoute>} />
@@ -368,7 +381,7 @@ function ParentEditionShell() {
 }
 
 function App() {
-  if (isParentEdition()) {
+  if (IS_PARENT_BUILD || isParentEdition()) {
     return <ParentEditionShell />;
   }
   return <StaffAppShell />;

@@ -10,6 +10,11 @@ import {
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { syncDataWithCloud } from '../db/sync';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import {
+    formatLocalDate,
+    getAttendanceServiceWeekId,
+    getServiceWeekFriday
+} from '../utils/serviceWeekUtils';
 
 // دالة مساعدة لتحويل أي صيغة تاريخ أو Timestamp إلى ميلي ثانية بدقة
 const parseTimestamp = (v) => {
@@ -25,11 +30,11 @@ const parseTimestamp = (v) => {
 const getLast3Fridays = () => {
     const fridays = [];
     const today = new Date();
-    const todayStr = new Date(today.getTime() - (today.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
+    const todayStr = formatLocalDate(today);
 
-    let d = new Date(today);
+    let d = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12, 0, 0, 0);
     for (let i = 0; i < 40 && fridays.length < 3; i++) {
-        const curDateStr = new Date(d.getTime() - (d.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
+        const curDateStr = formatLocalDate(d);
         if (d.getDay() === 5 && curDateStr <= todayStr) {
             fridays.push(curDateStr);
         }
@@ -117,8 +122,11 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                 if (!visitationMap.has(cId)) visitationMap.set(cId, []);
                 visitationMap.get(cId).push(date);
             } else if (recType === 'service') {
-                if (rec.status === 'present' || rec.status === 'attended' || !rec.status) {
+                const st = String(rec.status || 'present').trim().toLowerCase();
+                if (st !== 'absent' && st !== 'excused' && st !== 'unmarked' && rec.present !== false && rec.attended !== false) {
                     if (!attendedMap.has(cId)) attendedMap.set(cId, new Set());
+                    const serviceWeekId = getAttendanceServiceWeekId(rec);
+                    if (serviceWeekId) attendedMap.get(cId).add(serviceWeekId);
                     attendedMap.get(cId).add(date);
                 }
             }
@@ -140,7 +148,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                 continue;
             }
 
-            // أ) فحص غياب آخر 3 جُمع متتالية
+            // أ) فحص غياب آخر 3 جُمع متتالية (مع ربط حضور منتصف الأسبوع/الخميس بأسبوع الخدمة الخاص به)
             const attendedDates = attendedMap.get(cId) || new Set();
             let lastServiceDateStr = null;
             if (child.last_service) {
@@ -148,10 +156,11 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
                     lastServiceDateStr = child.last_service.slice(0, 10);
                 } else {
                     const t = parseTimestamp(child.last_service);
-                    if (t > 0) lastServiceDateStr = new Date(t).toISOString().split('T')[0];
+                    if (t > 0) lastServiceDateStr = formatLocalDate(new Date(t));
                 }
             }
-            const absentFridays = fridays.filter(f => !attendedDates.has(f) && lastServiceDateStr !== f);
+            const lastServiceWeekId = lastServiceDateStr ? getServiceWeekFriday(lastServiceDateStr) : null;
+            const absentFridays = fridays.filter(f => !attendedDates.has(f) && lastServiceDateStr !== f && lastServiceWeekId !== f);
             const hasConsecutiveAbsence = fridays.length >= 3 && absentFridays.length === fridays.length;
 
             // ب) فحص الافتقاد في آخر 30 يوماً
@@ -214,7 +223,7 @@ export default function SmartAlertsCard({ isMaster = false, allOsras = [], activ
             const now = Date.now();
             const nowIso = new Date(now).toISOString();
             const d = new Date(now);
-            const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            const todayStr = formatLocalDate(d);
             const rawStoredKey = String(localStorage.getItem('currentSyncKey') || '').trim();
             const isPrivileged = (k) => !k || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(String(k).trim());
             const cleanSyncKey = !isPrivileged(child.syncKey)

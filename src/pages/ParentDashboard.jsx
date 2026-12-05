@@ -12,6 +12,7 @@ import { decryptData } from '../encryption';
 import { TENANT_CONFIG, getActiveLogoUrl } from '../config/tenantConfig';
 import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
 import { resolveChildClassInfo } from '../utils/nameUtils';
+import { formatLocalDate } from '../utils/serviceWeekUtils';
 
 function getDistinctionBadge(grade, maxGrade) {
     if (!maxGrade || grade === null || grade === undefined) {
@@ -96,7 +97,7 @@ export default function ParentDashboard() {
 
                 const localEvents = await db.events.toArray();
                 if (localEvents?.length > 0) {
-                    const todayStr = new Date().toISOString().split('T')[0];
+                    const todayStr = formatLocalDate();
                     const relevant = localEvents
                         .filter(ev => !ev.isDeleted && (ev.isGlobal || ev.syncKey === 'global' || ev.syncKey === syncKey) && (!ev.date || ev.date >= todayStr))
                         .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
@@ -147,7 +148,7 @@ export default function ParentDashboard() {
         let globalEvs = [];
 
         const mergeEvents = () => {
-            const todayStr = new Date().toISOString().split('T')[0];
+            const todayStr = formatLocalDate();
             const byId = new Map();
             for (const ev of [...globalEvs, ...classEvs]) {
                 if (!ev || ev.isDeleted) continue;

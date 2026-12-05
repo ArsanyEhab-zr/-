@@ -7,9 +7,9 @@ import { doc, getDoc, getDocFromServer, onSnapshot, setDoc, writeBatch, collecti
 import { encryptData, decryptData } from '../encryption';
 import { firestore } from '../db/firebase';
 import {
-    ArrowRight, ShieldAlert, Users, User, Search, Phone, Crown, Layers, MessageCircle,
+    ArrowRight, ShieldAlert, ShieldCheck, Users, User, Search, Phone, Crown, Layers, MessageCircle,
     UserCircle, Key, AlertTriangle, CheckCircle, RefreshCw, Trash2, Target,
-    CheckSquare, Plus, Edit3, ArrowLeftRight, ChevronDown, Loader2
+    CheckSquare, Plus, Edit3, ArrowLeftRight, ChevronDown, ChevronLeft, Loader2
 } from 'lucide-react';
 import ExcelExporter from '../components/ExcelExporter';
 import ServantProfile from '../components/ServantProfile';
@@ -18,7 +18,8 @@ import { TENANT_CONFIG } from '../config/tenantConfig';
 import {
     syncDataWithCloud,
     buildCloudChildDocument,
-    getCurrentServantModificationName
+    getCurrentServantModificationName,
+    mergeChildRecordsPreservingPhoto
 } from '../db/sync';
 import {
     normalizeArabicName,
@@ -28,7 +29,20 @@ import {
     parseTimestampMs
 } from '../utils/nameUtils';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
-import { handleImageError, getAvatarUrl } from '../utils/imageUtils';
+import { handleImageError, getAvatarUrl, isValidProfilePic } from '../utils/imageUtils';
+import { generateChildId } from '../utils/idGenerator';
+import { isStrictAdminSession } from '../utils/adminAuth';
+
+const normalizeArabicIdentity = (name) => {
+    return String(name || '')
+        .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+};
 
 export default function MasterDashboard() {
     const navigate = useNavigate();
@@ -47,6 +61,7 @@ export default function MasterDashboard() {
     const isPriest = currentServant.role === 'كاهن';
     const isAmin = currentServant.role === 'أمين خدمة' || currentServant.role === 'أمين أسرة';
     const hasAccess = isSuperAdmin || isPriest || isAmin || isStageAdmin;
+    const isStrictAdmin = isStrictAdminSession();
 
     const allowedOsras = useMemo(() => {
         const allConfigured = getAllConfiguredOsras(appSettings);
@@ -245,7 +260,8 @@ export default function MasterDashboard() {
 
     const transferSourceChildren = useMemo(() => {
         if (!transferSourceKey || !children) return [];
-        return children.filter(c => c.syncKey === transferSourceKey);
+        const cleanSourceKey = String(transferSourceKey).trim();
+        return children.filter(c => String(c.syncKey || '').trim() === cleanSourceKey);
     }, [transferSourceKey, children]);
 
     const handleToggleTransferSelect = (childId) => {
@@ -266,136 +282,319 @@ export default function MasterDashboard() {
     };
 
     const executeTransfer = async () => {
-        if (!transferSourceKey || !transferTargetKey || transferSelectedIds.size === 0) return;
-        if (transferSourceKey === transferTargetKey) {
-            alert(' فصل المصدر والوجهة متطابقان! اختر فصلًا مختلفًا.');
+        const cleanSourceKey = String(transferSourceKey || '').trim();
+        const cleanTargetKey = String(transferTargetKey || '').trim();
+        if (!cleanSourceKey || !cleanTargetKey || transferSelectedIds.size === 0) return;
+        if (cleanSourceKey === cleanTargetKey) {
+            alert('فصل المصدر والوجهة متطابقان! اختر فصلاً مختلفاً.');
             return;
         }
         if (!window.confirm(`هل تريد ترحيل ${transferSelectedIds.size} مخدوم من الفصل المصدر إلى الفصل الجديد؟ هذه العملية ستنقل بياناتهم وسجلات حضورهم بالكامل.`)) return;
 
         setIsTransferring(true);
         try {
-            const batch = writeBatch(firestore);
-            let transferredCount = 0;
+            const commitChunkedOperations = async (operations) => {
+                const MAX_OPS_PER_BATCH = 400;
+                for (let i = 0; i < operations.length; i += MAX_OPS_PER_BATCH) {
+                    const chunk = operations.slice(i, i + MAX_OPS_PER_BATCH);
+                    const batch = writeBatch(firestore);
+                    for (const op of chunk) {
+                        if (op.type === 'set') {
+                            batch.set(op.ref, op.data, op.options || {});
+                        } else if (op.type === 'delete') {
+                            batch.delete(op.ref);
+                        }
+                    }
+                    await batch.commit();
+                }
+            };
+
             const now = Date.now();
+            const nowIso = new Date(now).toISOString();
             const modifier = getCurrentServantModificationName();
 
-            for (const childId of transferSelectedIds) {
+            // Strict lookup inside transferSourceChildren ONLY (never blindly from global children)
+            const sourceChildrenMap = new Map();
+            for (const c of transferSourceChildren) {
+                if (String(c.syncKey || '').trim() === cleanSourceKey) {
+                    sourceChildrenMap.set(String(c.id), c);
+                }
+            }
+
+            // Track known/allocated IDs to guarantee zero collisions when allocating fresh IDs
+            const usedIdsPool = new Set();
+            try {
+                const allLocalKids = await db.children.toArray();
+                allLocalKids.forEach(k => {
+                    if (k && k.id !== undefined && k.id !== null) usedIdsPool.add(String(k.id));
+                });
+            } catch {
+                // ignore local Dexie read issues when seeding collision pool
+            }
+
+            const allocateCollisionFreeDestId = async (gender) => {
+                const currentYear = new Date().getFullYear();
+                for (let attempt = 0; attempt < 25; attempt++) {
+                    const candidate = generateChildId(gender, currentYear, usedIdsPool);
+                    const candidateRef = doc(firestore, 'Osras', cleanTargetKey, 'children', String(candidate));
+                    const candidateSnap = await getDoc(candidateRef);
+                    if (!candidateSnap.exists()) {
+                        usedIdsPool.add(String(candidate));
+                        return String(candidate);
+                    }
+                    usedIdsPool.add(String(candidate));
+                }
+                const fallbackId = generateChildId(gender, currentYear, usedIdsPool);
+                usedIdsPool.add(String(fallbackId));
+                return String(fallbackId);
+            };
+
+            const childOps = [];
+            const transferredItems = [];
+            const sourceToDestIdMap = new Map();
+
+            for (const selectedId of transferSelectedIds) {
                 try {
-                    const child = children.find(c => c.id === childId);
-                    if (!child) continue;
+                    const child = sourceChildrenMap.get(String(selectedId));
+                    if (!child || String(child.syncKey || '').trim() !== cleanSourceKey) continue;
 
-                    const oldDocRef = doc(firestore, 'Osras', transferSourceKey, 'children', String(child.id));
-                    const newDocRef = doc(firestore, 'Osras', transferTargetKey, 'children', String(child.id));
+                    const sourceChildId = String(child.id);
+                    const childNormName = normalizeArabicIdentity(child.name);
 
+                    const oldDocRef = doc(firestore, 'Osras', cleanSourceKey, 'children', sourceChildId);
                     const oldSnap = await getDoc(oldDocRef);
-                    let decryptedData = child;
+
+                    let mergedBase = { ...child };
+                    let oldSnapBelongsToDifferentActiveStudent = false;
+
                     if (oldSnap.exists()) {
-                        const rawData = oldSnap.data();
-                        decryptedData = (rawData.payload ? decryptData(rawData.payload) : rawData) || child;
+                        const rawOldData = oldSnap.data();
+                        const decryptedOld = (rawOldData?.payload ? decryptData(rawOldData.payload) : rawOldData) || null;
+                        if (decryptedOld && typeof decryptedOld === 'object') {
+                            const oldNormName = normalizeArabicIdentity(decryptedOld.name);
+                            const oldIsDeleted = Boolean(
+                                rawOldData?.isDeleted || rawOldData?.deleted ||
+                                decryptedOld?.isDeleted || decryptedOld?.deleted
+                            );
+                            const isSameStudent = !oldNormName || !childNormName || oldNormName === childNormName;
+                            if (isSameStudent) {
+                                mergedBase = mergeChildRecordsPreservingPhoto(decryptedOld, child);
+                            } else if (!oldIsDeleted) {
+                                oldSnapBelongsToDifferentActiveStudent = true;
+                            }
+                        }
                     }
 
-                    // 1. Write active record to new class
+                    // Collision Guard: ALWAYS inspect target doc BEFORE writing
+                    let destChildId = sourceChildId;
+                    const candidateTargetRef = doc(firestore, 'Osras', cleanTargetKey, 'children', destChildId);
+                    const existingTargetSnap = await getDoc(candidateTargetRef);
+                    let existingTargetSameStudent = null;
+
+                    if (existingTargetSnap.exists()) {
+                        const rawTarget = existingTargetSnap.data();
+                        const decryptedTarget = (rawTarget?.payload ? decryptData(rawTarget.payload) : rawTarget) || {};
+                        const targetIsDeleted = Boolean(
+                            rawTarget?.isDeleted || rawTarget?.deleted ||
+                            decryptedTarget?.isDeleted || decryptedTarget?.deleted
+                        );
+                        const targetNormName = normalizeArabicIdentity(decryptedTarget?.name);
+                        const isDifferentActiveStudent = !targetIsDeleted &&
+                            Boolean(targetNormName) &&
+                            Boolean(childNormName) &&
+                            targetNormName !== childNormName;
+
+                        if (isDifferentActiveStudent) {
+                            destChildId = await allocateCollisionFreeDestId(mergedBase.gender || child.gender);
+                        } else if (!targetIsDeleted && targetNormName && childNormName && targetNormName === childNormName) {
+                            existingTargetSameStudent = decryptedTarget;
+                        }
+                    }
+
+                    if (existingTargetSameStudent) {
+                        mergedBase = mergeChildRecordsPreservingPhoto(mergedBase, existingTargetSameStudent);
+                    }
+
+                    const protectedPic = isValidProfilePic(mergedBase.profilePic)
+                        ? mergedBase.profilePic
+                        : (isValidProfilePic(child.profilePic) ? child.profilePic : '');
+
+                    const finalNewDocRef = doc(firestore, 'Osras', cleanTargetKey, 'children', destChildId);
+
+                    // 1. Active record in target class
                     const activeData = {
-                        ...child,
-                        ...decryptedData,
-                        id: String(child.id),
-                        syncKey: transferTargetKey,
+                        ...mergedBase,
+                        id: destChildId,
+                        syncKey: cleanTargetKey,
+                        profilePic: protectedPic,
                         oldSyncKey: null,
-                        movedTo: null,
+                        deleted: false,
                         isDeleted: false,
+                        mergedIntoCode: null,
+                        mergedInto: null,
+                        movedTo: null,
+                        archiveReason: null,
                         deletedAt: null,
                         deletedBy: null,
+                        photoExplicitlyRemoved: isValidProfilePic(protectedPic) ? false : Boolean(child.photoExplicitlyRemoved),
                         lastModifiedBy: modifier,
                         updatedAt: now,
                         isDirty: false
                     };
-                    batch.set(newDocRef, buildCloudChildDocument(activeData), { merge: true });
+                    childOps.push({
+                        type: 'set',
+                        ref: finalNewDocRef,
+                        data: buildCloudChildDocument(activeData),
+                        options: { merge: true }
+                    });
 
-                    // 2. Write atomic move-tombstone to old class (Part 2.2) so child NEVER exists as active in two classes!
-                    const oldTombstone = {
-                        ...activeData,
-                        syncKey: transferSourceKey,
-                        isDeleted: true,
-                        movedTo: transferTargetKey,
-                        deletedAt: now,
-                        deletedBy: 'نقل إلى فصل آخر',
-                        updatedAt: now
-                    };
-                    batch.set(oldDocRef, buildCloudChildDocument(oldTombstone), { merge: true });
+                    // 2. Source move-tombstone so child NEVER exists as active in two classes
+                    if (!oldSnapBelongsToDifferentActiveStudent) {
+                        const oldTombstone = {
+                            ...activeData,
+                            id: sourceChildId,
+                            syncKey: cleanSourceKey,
+                            deleted: true,
+                            isDeleted: true,
+                            movedTo: cleanTargetKey,
+                            deletedAt: nowIso,
+                            deletedBy: 'نقل إلى فصل آخر',
+                            updatedAt: now
+                        };
+                        childOps.push({
+                            type: 'set',
+                            ref: oldDocRef,
+                            data: buildCloudChildDocument(oldTombstone),
+                            options: { merge: true }
+                        });
+                    }
 
-                    transferredCount++;
+                    transferredItems.push({
+                        sourceChildId,
+                        originalRawId: child.id,
+                        destChildId,
+                        activeData
+                    });
+                    sourceToDestIdMap.set(sourceChildId, destChildId);
+                    usedIdsPool.add(destChildId);
                 } catch (err) {
-                    console.error('Failed to transfer child:', childId, err);
+                    console.error('Failed to prepare transfer for child:', selectedId, err);
                 }
             }
 
-            // ترحيل سجلات الغياب المرتبطة بهؤلاء الأطفال في فايربيز
+            if (transferredItems.length === 0) {
+                alert('لم يتم ترحيل أي مخدوم. تأكد من اختيار مخدومين صحيحين.');
+                return;
+            }
+
+            // Phase 1: Commit children transfer batches FIRST (chunked <= 400 ops)
+            await commitChunkedOperations(childOps);
+
+            // Phase 2: ONLY AFTER children batches succeed, commit attendance transfer batches (chunked <= 400 ops)
             try {
-                const attSnap = await getDocs(collection(firestore, 'Osras', transferSourceKey, 'attendance'));
-                const attBatch = writeBatch(firestore);
-                let attTransferredCount = 0;
+                const attSnap = await getDocs(collection(firestore, 'Osras', cleanSourceKey, 'attendance'));
+                const attOps = [];
 
                 for (const docSnap of attSnap.docs) {
                     const rawAtt = docSnap.data();
                     const decryptedAtt = rawAtt.payload ? decryptData(rawAtt.payload) : rawAtt;
-                    if (!decryptedAtt || !decryptedAtt.childId) continue;
+                    if (!decryptedAtt || decryptedAtt.childId === undefined || decryptedAtt.childId === null) continue;
 
-                    const isMatch = transferSelectedIds.has(String(decryptedAtt.childId)) ||
-                                    transferSelectedIds.has(Number(decryptedAtt.childId)) ||
-                                    (typeof decryptedAtt.childId === 'string' && transferSelectedIds.has(decryptedAtt.childId.trim()));
+                    const attChildIdStr = String(decryptedAtt.childId).trim();
+                    if (!sourceToDestIdMap.has(attChildIdStr)) continue;
 
-                    if (isMatch) {
-                        decryptedAtt.syncKey = transferTargetKey;
-                        decryptedAtt.updatedAt = now;
+                    const destChildId = sourceToDestIdMap.get(attChildIdStr);
+                    const updatedAtt = {
+                        ...decryptedAtt,
+                        childId: destChildId,
+                        syncKey: cleanTargetKey,
+                        updatedAt: now
+                    };
 
-                        const newDocId = `${decryptedAtt.date}_${decryptedAtt.childId}_${decryptedAtt.type || 'service'}`;
-                        const newAttDocRef = doc(firestore, 'Osras', transferTargetKey, 'attendance', newDocId);
-                        const oldAttDocRef = doc(firestore, 'Osras', transferSourceKey, 'attendance', docSnap.id);
+                    const sessionToken = String(updatedAtt.sessionId || updatedAtt.sessionKey || updatedAtt.type || 'service');
+                    const newDocId = `${updatedAtt.date}_${destChildId}_${sessionToken}`;
+                    const newAttDocRef = doc(firestore, 'Osras', cleanTargetKey, 'attendance', newDocId);
+                    const oldAttDocRef = doc(firestore, 'Osras', cleanSourceKey, 'attendance', docSnap.id);
 
-                        const newAttPayload = rawAtt.payload ? { payload: encryptData(decryptedAtt) } : decryptedAtt;
-                        attBatch.set(newAttDocRef, newAttPayload);
-                        attBatch.delete(oldAttDocRef);
-                        attTransferredCount++;
-                    }
+                    const newAttPayload = rawAtt.payload ? { payload: encryptData(updatedAtt) } : updatedAtt;
+                    attOps.push({ type: 'set', ref: newAttDocRef, data: newAttPayload });
+                    attOps.push({ type: 'delete', ref: oldAttDocRef });
                 }
 
-                if (attTransferredCount > 0) {
-                    await attBatch.commit();
+                if (attOps.length > 0) {
+                    await commitChunkedOperations(attOps);
                 }
             } catch (attErr) {
                 console.warn('[Transfer] Attendance transfer warning:', attErr.message);
             }
 
-            if (transferredCount > 0) {
-                await batch.commit();
+            // Phase 3: Update local Dexie cleanly (handling both string & legacy numeric IDs and collision ID remaps)
+            for (const item of transferredItems) {
+                const { sourceChildId, originalRawId, destChildId, activeData } = item;
+                const numericSourceId = /^\d+$/.test(sourceChildId) ? Number(sourceChildId) : null;
+                const idChanged = String(destChildId) !== String(sourceChildId);
 
-                // تحديث Dexie محلياً لجميع السجلات (أطفال، حضور، درجات)
-                for (const childId of transferSelectedIds) {
-                    const strId = String(childId).trim();
-                    try {
-                        await db.children.where('id').equals(strId).modify({
-                            syncKey: transferTargetKey,
-                            oldSyncKey: null,
-                            movedTo: null,
-                            isDeleted: false,
-                            lastModifiedBy: modifier,
-                            isDirty: false,
-                            updatedAt: now
-                        });
-                        await db.attendance.where('childId').equals(strId).modify({ syncKey: transferTargetKey, isDirty: false, updatedAt: now });
-                        await db.grades.where('childId').equals(strId).modify({ syncKey: transferTargetKey, isDirty: false, updatedAt: now });
-                    } catch (_e) {}
+                try {
+                    const existingLocal = (await db.children.get(originalRawId))
+                        || (await db.children.get(sourceChildId))
+                        || (numericSourceId !== null ? await db.children.get(numericSourceId) : null);
+
+                    const nextLocalChild = {
+                        ...(existingLocal || {}),
+                        ...activeData,
+                        id: destChildId,
+                        syncKey: cleanTargetKey,
+                        oldSyncKey: null,
+                        movedTo: null,
+                        deleted: false,
+                        isDeleted: false,
+                        mergedIntoCode: null,
+                        mergedInto: null,
+                        archiveReason: null,
+                        deletedAt: null,
+                        deletedBy: null,
+                        lastModifiedBy: modifier,
+                        isDirty: false,
+                        updatedAt: now
+                    };
+
+                    await db.children.put(nextLocalChild);
+
+                    if (idChanged) {
+                        await db.children.delete(originalRawId).catch(() => {});
+                        await db.children.delete(sourceChildId).catch(() => {});
+                        if (numericSourceId !== null) {
+                            await db.children.delete(numericSourceId).catch(() => {});
+                        }
+                    } else if (originalRawId !== destChildId) {
+                        await db.children.delete(originalRawId).catch(() => {});
+                    }
+
+                    const relatedPatch = {
+                        childId: destChildId,
+                        syncKey: cleanTargetKey,
+                        isDirty: false,
+                        updatedAt: now
+                    };
+                    await db.attendance.where('childId').equals(sourceChildId).modify(relatedPatch);
+                    if (numericSourceId !== null) {
+                        await db.attendance.where('childId').equals(numericSourceId).modify(relatedPatch);
+                    }
+
+                    await db.grades.where('childId').equals(sourceChildId).modify(relatedPatch);
+                    if (numericSourceId !== null) {
+                        await db.grades.where('childId').equals(numericSourceId).modify(relatedPatch);
+                    }
+                } catch (_e) {
+                    console.warn('[Transfer] Local Dexie update warning:', _e?.message);
                 }
-
-                alert(` تم ترحيل ${transferredCount} مخدوم وبياناتهم بنجاح!`);
-                setTransferSelectedIds(new Set());
-                setTransferSourceKey('');
-                setTransferTargetKey('');
-                setShowTransferTool(false);
-            } else {
-                alert('لم يتم ترحيل أي مخدوم. تأكد من اختيار مخدومين صحيحين.');
             }
+
+            alert(`تم ترحيل ${transferredItems.length} مخدوم وبياناتهم بنجاح!`);
+            setTransferSelectedIds(new Set());
+            setTransferSourceKey('');
+            setTransferTargetKey('');
+            setShowTransferTool(false);
         } catch (error) {
             console.error('Transfer error:', error);
             alert('حدث خطأ أثناء الترحيل: ' + error.message);
@@ -543,6 +742,38 @@ export default function MasterDashboard() {
 
             <main className="p-4 max-w-4xl mx-auto mt-4">
 
+                {/* فصل الخدام - حصري للإدارة المركزية فقط */}
+                {isStrictAdmin && !selectedOsraKey && (
+                    <div className="mb-4 animate-in fade-in slide-in-from-top-4">
+                        <button
+                            type="button"
+                            onClick={() => navigate('/admin/servants-hub')}
+                            style={{ background: 'linear-gradient(135deg, #1B2A59 0%, #22356B 65%, #9B6E1F 100%)' }}
+                            className="w-full p-4 sm:p-5 rounded-3xl shadow-lg border-2 border-[#C8942E]/60 hover:border-[#F7E8C1]/80 hover:shadow-xl hover:scale-[1.005] active:scale-[0.995] transition-all flex items-center justify-between gap-4 text-right cursor-pointer"
+                        >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                                <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-white/15 border border-[#F7E8C1]/40 flex items-center justify-center shrink-0 shadow-inner">
+                                    <ShieldCheck size={26} className="text-[#F7E8C1]" />
+                                </div>
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <h3 className="text-base sm:text-lg font-black text-[#F7E8C1]">فصل الخدام</h3>
+                                        <span className="text-[10px] font-black bg-[#C8942E]/30 text-[#F7E8C1] border border-[#F7E8C1]/30 px-2 py-0.5 rounded-full">
+                                            للإدارة المركزية فقط
+                                        </span>
+                                    </div>
+                                    <p className="text-xs font-bold text-indigo-100/90 mt-1 truncate">
+                                        متابعة حضور الخدام الأسبوعي، التسبحة، القداس، والتقارير الفورية
+                                    </p>
+                                </div>
+                            </div>
+                            <div className="w-9 h-9 rounded-full bg-white/15 border border-[#F7E8C1]/30 flex items-center justify-center shrink-0 text-[#F7E8C1]">
+                                <ChevronLeft size={20} />
+                            </div>
+                        </button>
+                    </div>
+                )}
+
                 {/* أداة ترحيل المخدومين بين الفصول - Super Admin فقط */}
                 {isSuperAdmin && !selectedOsraKey && (
                     <div className="mb-6 animate-in fade-in slide-in-from-top-4">
@@ -559,10 +790,17 @@ export default function MasterDashboard() {
                             <div className="mt-3 bg-white p-5 rounded-3xl border-2 border-indigo-100 shadow-lg">
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
                                     <div>
-                                        <label className="block text-xs font-black text-slate-600 mb-2"> فصل المصدر</label>
+                                        <label className="block text-xs font-black text-slate-600 mb-2">فصل المصدر</label>
                                         <select
                                             value={transferSourceKey}
-                                            onChange={(e) => { setTransferSourceKey(e.target.value); setTransferSelectedIds(new Set()); }}
+                                            onChange={(e) => {
+                                                const newSourceKey = e.target.value;
+                                                setTransferSourceKey(newSourceKey);
+                                                setTransferSelectedIds(new Set());
+                                                if (transferTargetKey === newSourceKey) {
+                                                    setTransferTargetKey('');
+                                                }
+                                            }}
                                             className="w-full p-3 rounded-xl border-2 border-slate-200 font-bold text-sm bg-slate-50 focus:border-indigo-400 focus:outline-none transition-colors"
                                         >
                                             <option value="">-- اختر فصل المصدر --</option>
@@ -572,7 +810,7 @@ export default function MasterDashboard() {
                                         </select>
                                     </div>
                                     <div>
-                                        <label className="block text-xs font-black text-slate-600 mb-2"> الفصل الجديد / الوجهة</label>
+                                        <label className="block text-xs font-black text-slate-600 mb-2">الفصل الجديد / الوجهة</label>
                                         <select
                                             value={transferTargetKey}
                                             onChange={(e) => setTransferTargetKey(e.target.value)}

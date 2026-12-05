@@ -5,6 +5,7 @@ import { Download, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { ensureExcelSafeImage, sanitizeExcelRow, isValidProfilePic } from '../utils/imageUtils';
 import { getAllConfiguredOsras, resolveChildClassInfo } from '../utils/nameUtils';
 import { getActiveValidChildren } from '../utils/activeChildrenFilter';
+import { getAttendanceServiceWeekId } from '../utils/serviceWeekUtils';
 
 /**
  * Strictly determines whether a child record is active and eligible for reports/exports.
@@ -48,7 +49,7 @@ export default function ExcelExporter({
         setIsExporting(true);
         setStatusNote(null);
         try {
-            const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '');
+            const currentSyncKey = String(localStorage.getItem('currentSyncKey') || '').trim();
             const isMaster = currentSyncKey === 'MASTER_ACCESS' || currentSyncKey === 'ADMIN_MODE';
             const currentServantObj = JSON.parse(localStorage.getItem('currentServant') || '{}');
             const allowedClasses = Array.isArray(currentServantObj.allowedClasses) ? currentServantObj.allowedClasses : [];
@@ -159,6 +160,7 @@ export default function ExcelExporter({
 
                 detailedAttRows.push({
                     'التاريخ': att.date || '',
+                    'أسبوع الخدمة (الجمعة)': getAttendanceServiceWeekId(att),
                     'الكود': owner.id,
                     'الاسم بالكامل': owner.name,
                     'اسم الفصل': ownerClass.osraName,
@@ -241,6 +243,7 @@ export default function ExcelExporter({
                 sheet2['!views'] = [{ rightToLeft: true }];
                 sheet2['!cols'] = [
                     { wch: 14 },
+                    { wch: 18 },
                     { wch: 15 },
                     { wch: 28 },
                     { wch: 24 },
